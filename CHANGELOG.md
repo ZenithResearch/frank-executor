@@ -8,6 +8,8 @@
   manifest before assembling a guarded Case proposal. A generated proposal
   binds the exact Procedure publication for independent Service verification
   and keeps its original command identity for result recovery.
+- Include the proposed node-to-step support mapping in the generated command
+  so Service can verify and retain it before release.
 
 - Add a fixed, owner-reviewable mock execution binding for the Anima transport
   proof and reject any mock artifact that omits its exact test label.

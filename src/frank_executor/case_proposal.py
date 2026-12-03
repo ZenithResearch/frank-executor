@@ -62,6 +62,8 @@ class CaseProposalIntent:
         if original.operation == _GENERATED_OPERATION:
             _require(original.payload["procedure_origin"] == {key: origin.get(key) for key in _PROCEDURE_ORIGIN_KEYS},
                      "Retained origin differs from the original generated proposal")
+            _require(original.payload["runtime_support"] == origin.get("runtime_support"),
+                     "Retained support differs from the original generated proposal")
 
     def command(self):
         return decode_json(self.command_bytes)
@@ -147,7 +149,7 @@ def _procedure_reads(client, runtime_store, namespace, procedure_id, source_ref,
 
 
 def _support_edges(graph, edges, verified_steps):
-    _require(type(graph) is dict and type(edges) is list and edges,
+    _require(type(graph) is dict and type(edges) is list and 1 <= len(edges) <= 512,
              "An explicit handling graph and Runtime support mapping are required")
     node_ids = {node["id"] for node in graph["nodes"]}
     for edge in edges:
@@ -287,6 +289,7 @@ def _assemble(request_id, operation, procedure_client, service_reader, service_r
                    "request_version": request_ref["canonical_version"], "content": content}}
     if operation == _GENERATED_OPERATION:
         command["payload"]["procedure_origin"] = procedure_origin
+        command["payload"]["runtime_support"] = support
     _require(_COMMAND.is_valid(command), "Guarded proposal does not match the Service command contract")
     original = GuardedCommand.parse(canonical(command))
     origin = {"schema": "frank.case-proposal-origin.v1", "command_digest": original.digest,

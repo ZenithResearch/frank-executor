@@ -323,6 +323,10 @@ def test_generated_operation_requires_owner_origin_and_does_not_fall_back(select
     fields = {"runtime_store", "namespace", "procedure_id", "source_ref", "publication_ref", "pin",
               "manifest", "manifest_input", "manifest_schema_ref"}
     assert command["payload"]["procedure_origin"] == {key: origin[key] for key in fields}
+    assert command["payload"]["runtime_support"] == origin["runtime_support"] == selected["runtime_support"]
+    substituted_origin = {**origin, "runtime_support": [{"node_id": "intake", "step_id": "review"}]}
+    with pytest.raises(Rejected, match="Retained support differs"):
+        CaseProposalIntent(generated.command_bytes, canonical(substituted_origin), generated.command_digest)
     recover = generated.recovery_query("recover-generated")
     assert recover["payload"]["command"] == command
     assert s["origin_reader"].queries == []
@@ -331,9 +335,16 @@ def test_generated_operation_requires_owner_origin_and_does_not_fall_back(select
         s["writer"].execute(command, generated.command_bytes)
     assert denied.value.code == "unsupported_capability"
     s["api"].procedure_origin_reader = s["origin_reader"]
-    receipt = s["writer"].execute(command, generated.command_bytes)
+
+    def lose_reply(path, body, evidence):
+        s["writer"].transport(path, body, evidence)
+        raise TimeoutError("synthetic generated proposal response loss")
+
+    with pytest.raises(TimeoutError):
+        GuardedClient(lose_reply).execute(command, generated.command_bytes)
+    receipt = generated.recover(s["reader"], request_id="recover-generated", evidence=canonical(recover))
     assert generated.accept_result(receipt) == receipt
-    assert generated.recover(s["reader"], request_id="recover-generated", evidence=canonical(recover)) == receipt
+    assert s["writer"].execute(command, generated.command_bytes) == receipt
     assert len(s["origin_reader"].queries) == 1
     assert s["origin_reader"].queries[0]["payload"]["source_ref"] == origin["source_ref"]
 
@@ -348,5 +359,7 @@ def test_generated_operation_requires_owner_origin_and_does_not_fall_back(select
     proof = document(exact_origin, "read-exact-procedure-origin")["body"]
     assert proof["classification"] == "generated"
     assert proof["procedure"] == command["payload"]["procedure_origin"]
+    assert proof["runtime_support"] == selected["runtime_support"]
+    assert proof["runtime_support_sha256"] == sha256(canonical(selected["runtime_support"]))
     assert proof["command_digest"] == generated.command_digest
     assert proof["subject_id"] == "fixture-operator"
