@@ -4,6 +4,10 @@
 
 ### Added
 
+- Add private Case evidence adapters for the Frank journal and authenticated
+  Matrix original events. Service can bind delivery and replies to the exact
+  authorized Case revision without opening a Frank writer.
+
 - Retain exact Case-scoped Matrix dispatch intent and account binding. An
   explicit retry reuses the original transaction and correlation, and the
   retained Matrix acknowledgement records delivery separately from work.

@@ -174,7 +174,11 @@ class Journal:
 
     def case_matrix_delivery(self, delivery_id, intent_sha256):
         with self.connection() as db:
-            saved = db.execute("SELECT * FROM case_matrix_dispatches WHERE delivery_id=?", (delivery_id,)).fetchone()
+            return self._read_case_matrix_delivery(db, delivery_id, intent_sha256)
+
+    @classmethod
+    def _read_case_matrix_delivery(cls, db, delivery_id, intent_sha256):
+        saved = db.execute("SELECT * FROM case_matrix_dispatches WHERE delivery_id=?", (delivery_id,)).fetchone()
         if saved is None or saved["intent_sha256"] != intent_sha256:
             raise Rejected("Original Case Matrix delivery intent does not match")
         intent = json.loads(saved["intent"])
@@ -188,7 +192,7 @@ class Journal:
                     or digest(ack) != saved["ack_sha256"] or ack["event_id"] != saved["event_id"]))):
             raise Rejected("Retained Case Matrix delivery digest mismatch")
         if ack is not None:
-            self._check_case_matrix_ack(intent, intent_sha256, ack)
+            cls._check_case_matrix_ack(intent, intent_sha256, ack)
         return {"intent": intent, "state": saved["state"], "ack": ack}
 
     @staticmethod
