@@ -1,6 +1,7 @@
 """Owned fake-process protocol tests, not Native signing/installed qualification."""
 import asyncio
 import base64
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -27,6 +28,13 @@ QUERY_PAYLOADS = {
     "version.get": {"process_version": "version"},
     "receipt.get": {"receipt_id": "receipt"},
 }
+OBSERVATION_PROFILE = "castalia.wallet-service-command.runtime-owner-observation.v1"
+OBSERVATION_SCOPE = {
+    "expected_store": {"store_id": "123e4567-e89b-42d3-a456-426614174000",
+                       "dataset_epoch": "d2483146-3f67-4d03-ac20-b6615be6dc8c"},
+    "pin": {"process_id": "development-sop", "process_version": "development-v1", "compilation_hash": "a" * 64},
+    "run_id": "run-1",
+}
 
 
 COMPLETED_JOURNAL = f"""ledger=base/"completed.json"
@@ -52,7 +60,7 @@ def command():
                             payload={"actor_id": "actor", "capabilities": ["compute"], "resources": []})
 
 
-def setup(tmp_path, behavior=None, *, timeout=2):
+def setup(tmp_path, behavior=None, *, timeout=2, profile_fields=None):
     # Import inside test setup so the separate test-first patch collects normally
     # before the production module exists, then fails on that missing module.
     from frank_executor.wallet_authority import WalletCallAuthority
@@ -62,6 +70,7 @@ def setup(tmp_path, behavior=None, *, timeout=2):
         "schema": "castalia.wallet-service-command.v1", "application": "runtime",
         "native_configuration": "/unused/native.json", "native_configuration_sha256": "a" * 64,
         "wallet_root": "/unused/wallet", "store_binding": {}, "expected_state": {},
+        **(profile_fields or {}),
     }))
     configuration.chmod(0o600)
     executable = tmp_path / "fake-wallet-command"
@@ -98,6 +107,56 @@ def reaped(tmp_path):
         os.waitpid(pid, os.WNOHANG)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_pinned_successor_profile_loads_without_widening_the_frank_issuer(tmp_path, monkeypatch):
+    authority, _, _ = setup(tmp_path, profile_fields={"schema": OBSERVATION_PROFILE,
+                                                       "runtime_observation": OBSERVATION_SCOPE})
+    authority.check_available()
+    assert not (tmp_path / "calls.jsonl").exists()
+    dispatched = []
+
+    async def worker(invoke, mode, raw):
+        assert invoke == authority._invoke
+        dispatched.append((mode, raw))
+        return ENVELOPE
+
+    monkeypatch.setattr(authority, "_worker", worker)
+    scope = OBSERVATION_SCOPE
+    query = {"schema": "owner.runtime-query.v1", "operation": "run.observation", "request_id": "fixture-observation",
+             "expected_store": scope["expected_store"], "payload": {"run_id": scope["run_id"], "pin": scope["pin"],
+                                                                   "expected_run_version": None}}
+    for acquire in (authority.evidence, authority.resume_evidence):
+        with pytest.raises(Rejected, match=DENIAL):
+            asyncio.run(acquire(canonical(query)))
+    assert dispatched == []
+    old_query = {"schema": "runtime.query.v1", "operation": "process.get", "payload": {"process_id": "development-sop"}}
+    assert asyncio.run(authority.evidence(canonical(old_query))) == ENVELOPE
+    assert dispatched == [("query", canonical(old_query))]
+
+
+@pytest.mark.parametrize("changed", ["legacy-with-scope", "missing-scope", "extra-scope-field", "different-app",
+                                     "store-substitution", "invalid-pin", "extra-top-field"])
+def test_successor_config_parser_denies_incompatible_closed_shapes_before_launch(tmp_path, changed):
+    value = {"schema": OBSERVATION_PROFILE, "runtime_observation": deepcopy(OBSERVATION_SCOPE)}
+    if changed == "legacy-with-scope":
+        value["schema"] = "castalia.wallet-service-command.v1"
+    if changed == "missing-scope":
+        value.pop("runtime_observation")
+    if changed == "extra-scope-field":
+        value["runtime_observation"]["scope"] = "unreviewed"
+    if changed == "different-app":
+        value["application"] = "service"
+    if changed == "store-substitution":
+        value["runtime_observation"]["expected_store"]["activation_id"] = "wrong-contract"
+    if changed == "invalid-pin":
+        value["runtime_observation"]["pin"]["compilation_hash"] = "bad"
+    if changed == "extra-top-field":
+        value["unreviewed"] = True
+    authority, _, _ = setup(tmp_path, profile_fields=value)
+    with pytest.raises(Rejected, match=DENIAL):
+        authority.check_available()
+    assert not (tmp_path / "calls.jsonl").exists()
 
 
 def test_exact_canonical_stdin_and_explicit_public_sdk_evidence(tmp_path):
