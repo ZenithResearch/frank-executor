@@ -4,6 +4,10 @@
 
 ### Added
 
+- Retain exact Case-scoped Matrix dispatch intent and account binding. An
+  explicit retry reuses the original transaction and correlation, and the
+  retained Matrix acknowledgement records delivery separately from work.
+
 - Verify retained Procedure files, the reviewed process pin and the Frank
   manifest before assembling a guarded Case proposal. A generated proposal
   binds the exact Procedure publication for independent Service verification

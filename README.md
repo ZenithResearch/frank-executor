@@ -25,6 +25,13 @@ PNG/JPEG reference to the same model turn. Missing input bytes never degrade to 
 filename, browser URL, shared workspace or model guess; see the
 [live-provider pilot](docs/hermes-live-provider-pilot.md).
 
+The optional `frank_executor.case_matrix_dispatch` API sends a retained Case
+release node through an explicitly reviewed Matrix route. It binds the recipient
+Entity, current owner activation, account and device, and preserves the original
+transaction for unknown outcomes. Its Matrix acknowledgement records delivery.
+The candidate adapter covers plaintext rooms. Encrypted rooms require a
+qualified crypto adapter.
+
 ## Install and verify
 
 Use Python3.12 and the matching public `process-runtime==0.1.0` distribution, which

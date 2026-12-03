@@ -5,6 +5,8 @@ from ..model import Rejected, canonical, digest, decode_json, validate_result
 from ..connector_capture import (ConnectorCapture, CapturePending, MAX_MATRIX_ROOMS,
                                  MAX_MATRIX_EVENTS, MAX_PAGE_RESULTS, MAX_REFERENCE_BYTES)
 
+_CASE_STATE_ABSENT = object()
+
 
 class MatrixAdapter:
     contract_version = "frank.integration.v1"
@@ -60,16 +62,29 @@ class MatrixAdapter:
             self.config = decode_json(canonical(config))
 
     async def _call(self, method, path, *, missing_ok=False, **kwargs):
+        return await self._call_pinned(self.config["homeserver"], self.token, method, path,
+                                       missing_ok=missing_ok, **kwargs)
+
+    async def _call_pinned(self, homeserver, token, method, path, *, missing_ok=False, content_type=None,
+                           case_state=False, **kwargs):
+        headers = {"Authorization": "Bearer " + token}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
         try:
             response = await self.client.request(
                 method,
-                self.config["homeserver"].rstrip("/") + "/_matrix/client/v3" + path,
-                headers={"Authorization": "Bearer " + self.token},
+                homeserver.rstrip("/") + "/_matrix/client/v3" + path,
+                headers=headers,
                 follow_redirects=False,
                 timeout=20,
                 **kwargs,
             )
             if missing_ok and response.status_code == 404:
+                if case_state:
+                    content = decode_json(response.content)
+                    if not isinstance(content, dict) or content.get("errcode") != "M_NOT_FOUND":
+                        raise Rejected("Matrix room encryption state could not be established")
+                    return _CASE_STATE_ABSENT
                 return None
             if response.status_code >= 300:
                 raise Rejected("Matrix request rejected")
@@ -114,6 +129,51 @@ class MatrixAdapter:
             "ready": self.ready,
             "code": "ready" if self.ready else "disconnected",
         }
+
+    def _case_route(self, account, route):
+        configured = self.config["routes"].get(route["route_id"])
+        if (not self.ready or not self.token or self.integration_id != account["integration_id"]
+                or account["homeserver"] != self.config["homeserver"].rstrip("/")
+                or self.config["account_id"] != account["account_id"]
+                or configured != {"room_id": route["room_id"], "sender_id": route["matrix_user_id"]}):
+            raise Rejected("Case dispatch differs from the configured account or explicit Matrix route")
+        return self.token
+
+    async def _send_case_message(self, account, route, *, transaction_id, content, before_send):
+        """Bound plaintext Case transport. The caller retains and admits the exact intent."""
+        token = self._case_route(account, route)
+        homeserver, room = account["homeserver"], route["room_id"]
+        encoded_room = quote(room, safe="")
+        user = await self._call_pinned(homeserver, token, "GET", "/account/whoami")
+        if (not isinstance(user, dict) or user.get("user_id") != account["account_id"]
+                or user.get("device_id") != account["device_id"]):
+            raise Rejected("Matrix Case dispatch account or device changed")
+        member = await self._call_pinned(homeserver, token, "GET",
+            f"/rooms/{encoded_room}/state/m.room.member/{quote(account['account_id'], safe='')}")
+        if not isinstance(member, dict) or member.get("membership") != "join":
+            raise Rejected("Matrix Case dispatch requires the exact joined room")
+        encryption = await self._call_pinned(homeserver, token, "GET",
+            f"/rooms/{encoded_room}/state/m.room.encryption", missing_ok=True, case_state=True)
+        if encryption is not _CASE_STATE_ABSENT:
+            raise Rejected("Encrypted Matrix rooms require a qualified crypto adapter")
+        power = await self._call_pinned(homeserver, token, "GET", f"/rooms/{encoded_room}/state/m.room.power_levels")
+        if not isinstance(power, dict) or not isinstance(power.get("users", {}), dict) or not isinstance(power.get("events", {}), dict):
+            raise Rejected("Matrix Case dispatch power levels could not be established")
+        actual = power.get("users", {}).get(account["account_id"], power.get("users_default", 0))
+        required = power.get("events", {}).get("m.room.message", power.get("events_default", 0))
+        if type(actual) is not int or type(required) is not int or actual < required:
+            raise Rejected("Matrix account may not send the reviewed Case message")
+        if self._case_route(account, route) != token:
+            raise Rejected("Matrix credential changed during Case dispatch preflight")
+        before_send()
+        data = await self._call_pinned(homeserver, token, "PUT",
+            f"/rooms/{encoded_room}/send/m.room.message/{quote(transaction_id, safe='')}",
+            content=content, content_type="application/json")
+        reference = data.get("event_id") if isinstance(data, dict) else None
+        if (not isinstance(reference, str) or not reference.startswith("$") or len(reference) < 2
+                or len(reference) > 1024 or any(c.isspace() or ord(c) < 32 for c in reference)):
+            raise Rejected("Matrix Case send lacked a stable acknowledgement")
+        return reference
 
     async def send(self, work):
         if not self.ready:
