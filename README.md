@@ -42,6 +42,17 @@ Native helper with a recorded source/artifact digest. See
 and fake providers. Synthetic process output is not Native signature evidence.
 Private qualification logs are not part of this public repository.
 
+The optional `frank_executor.case_proposal` API requires the reviewed Runtime
+build that exposes the Procedure client and the matching `service-management`
+build. `assemble_case_proposal(..., generated=True)` prepares a proposal from
+exact owner reads. Keep its original command and digest for submission and
+read-only result recovery. Service verifies the Procedure publication before
+retaining the proposal. Plan release is a separate reviewed command.
+
+Run `tests/test_procedure_manifest.py` and `tests/test_case_proposal.py` against
+both reviewed builds to qualify this composition. The generated path requires
+`case.plan.generated-proposal.publish` and a configured Service Procedure reader.
+
 ## Execution and recovery
 
 The default development configuration requires explicit untrusted opt-in in both

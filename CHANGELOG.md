@@ -4,6 +4,11 @@
 
 ### Added
 
+- Verify retained Procedure files, the reviewed process pin and the Frank
+  manifest before assembling a guarded Case proposal. A generated proposal
+  binds the exact Procedure publication for independent Service verification
+  and keeps its original command identity for result recovery.
+
 - Add a fixed, owner-reviewable mock execution binding for the Anima transport
   proof and reject any mock artifact that omits its exact test label.
 
