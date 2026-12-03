@@ -123,12 +123,15 @@ class CaseMatrixIntent:
 
 
 class CaseMatrixDispatcher:
-    def __init__(self, journal, matrix, *, account, current_owner_scope, clock):
+    def __init__(self, journal, matrix, *, account, current_owner_scope, clock, case_encryption=None):
         _require(type(journal) is Journal and isinstance(matrix, MatrixAdapter) and callable(current_owner_scope)
                  and callable(clock), "Case Matrix dispatch requires configured Journal, Matrix and owner ports")
+        _require(case_encryption is None or callable(getattr(case_encryption,"encrypt",None)),
+                 "Case Matrix encryption requires the qualified account crypto port")
         self._journal, self._matrix = journal, matrix
         self._account = _account(account)
         self._current_owner_scope, self._clock = current_owner_scope, clock
+        self._case_encryption=case_encryption
 
     def _validate_current(self, expected):
         selector = {key: expected[key] for key in ("service_store", "case_ref", "release_id", "node_id", "admission_id")}
@@ -165,7 +168,8 @@ class CaseMatrixDispatcher:
         intent = {"schema": "frank.case-matrix-intent.v1", "delivery_id": delivery, "correlation_id": correlation,
                   "slot": slot, "owner_scope": scope, "account": self._account,
                   "message_bytes": canonical(content).decode()}
-        return CaseMatrixIntent(delivery, self._journal.retain_case_matrix_intent(intent), correlation)
+        retained=self._journal.retain_case_matrix_intent(intent,transport=self._transport(scope["route"]))
+        return CaseMatrixIntent(delivery,retained,correlation)
 
     async def dispatch(self, reference):
         return await self._send(reference, recovery=False)
@@ -188,6 +192,31 @@ class CaseMatrixDispatcher:
         scope, route = intent["owner_scope"], intent["owner_scope"]["route"]
         self._validate_current(scope)
         sending = False
+        mode,policy_sha256=self._transport(route)
+        self._journal.require_case_matrix_transport(reference.delivery_id,reference.intent_sha256,mode,policy_sha256)
+        encrypted=mode=="megolm"
+        if encrypted and self._case_encryption is None:
+            raise Rejected("Reviewed encrypted Case dispatch requires its qualified crypto port")
+
+        async def seal_ciphertext():
+            saved_body=self._journal.case_matrix_ciphertext(reference.delivery_id,reference.intent_sha256,policy_sha256)
+            if saved_body is not None:
+                self._validate_ciphertext(decode_json(saved_body))
+                return saved_body
+            if recovery:
+                raise Rejected("Original encrypted Case delivery has no retained ciphertext")
+            self._validate_current(scope)
+            selection={"account":self._account,"route":route,"transaction_id":reference.delivery_id,
+                       "intent_sha256":reference.intent_sha256,"content":decode_json(intent["message_bytes"])}
+            result=await self._case_encryption.encrypt(decode_json(canonical(selection)))
+            _object(result,{"account","room_id","transaction_id","intent_sha256","ciphertext"},"Exact Case ciphertext binding required")
+            _require((result["account"],result["room_id"],result["transaction_id"],result["intent_sha256"])
+                     ==(self._account,route["room_id"],reference.delivery_id,reference.intent_sha256),
+                     "Ciphertext belongs to another account, room, or Case intent")
+            self._validate_ciphertext(result["ciphertext"])
+            self._validate_current(scope)
+            return self._journal.case_matrix_ciphertext(reference.delivery_id,reference.intent_sha256,policy_sha256,
+                                                        ciphertext=result["ciphertext"])
 
         def before_send():
             nonlocal sending
@@ -198,7 +227,7 @@ class CaseMatrixDispatcher:
 
         try:
             event = await self._matrix._send_case_message(self._account, route, transaction_id=reference.delivery_id,
-                content=intent["message_bytes"].encode(), before_send=before_send)
+                content=intent["message_bytes"].encode(), before_send=before_send,seal_ciphertext=seal_ciphertext if encrypted else None)
             ack = {"schema": "frank.case-matrix-ack.v1", "delivery_id": reference.delivery_id,
                    "correlation_id": reference.correlation_id, "intent_sha256": reference.intent_sha256,
                    "homeserver_id": route["homeserver_id"], "room_id": route["room_id"], "event_id": event}
@@ -208,3 +237,14 @@ class CaseMatrixDispatcher:
                 raise UnknownOutcome("Original Case Matrix delivery awaits an exact acknowledgement") from None
             raise
         return ack
+
+    def _validate_ciphertext(self,value):
+        fields={"algorithm","ciphertext","device_id","sender_key","session_id"}
+        _object(value,fields,"Case cipher output requires only exact Megolm event content")
+        _require(value["algorithm"]=="m.megolm.v1.aes-sha2" and value["device_id"]==self._account["device_id"]
+                 and _text(value["ciphertext"],196_608) and _text(value["sender_key"],256) and _text(value["session_id"],256),
+                 "Case cipher output is invalid for the reviewed device")
+
+    def _transport(self,route):
+        mode="megolm" if route["room_id"] in self._matrix.encrypted_case_rooms else "plaintext"
+        return mode,digest({"mode":mode,"account":self._account,"route":route})

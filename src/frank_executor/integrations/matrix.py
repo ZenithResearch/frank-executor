@@ -14,7 +14,7 @@ class MatrixAdapter:
 
     def __init__(
         self, integration_id, config, *, client, secret_resolver, environment="production",
-        connector_capture=None
+        connector_capture=None, encrypted_case_rooms=()
     ):
         if set(config) != {"homeserver", "account_id", "token_ref", "routes"}:
             raise Rejected("Malformed Matrix configuration")
@@ -52,6 +52,10 @@ class MatrixAdapter:
         )
         self.token = None
         self.ready = False
+        if (not isinstance(encrypted_case_rooms,tuple) or len(set(encrypted_case_rooms))!=len(encrypted_case_rooms)
+                or not set(encrypted_case_rooms)<={route["room_id"] for route in config["routes"].values()}):
+            raise Rejected("Encrypted Case rooms must be explicitly configured")
+        self.encrypted_case_rooms=frozenset(encrypted_case_rooms)
         self.connector_capture = connector_capture
         if connector_capture is not None:
             if type(connector_capture) is not ConnectorCapture:
@@ -108,7 +112,8 @@ class MatrixAdapter:
                 encryption = await self._call(
                     "GET", f"/rooms/{quote(room, safe='')}/state/m.room.encryption", missing_ok=True
                 )
-                if encryption is not None:
+                if encryption is not None and (room not in self.encrypted_case_rooms
+                        or not isinstance(encryption,dict) or encryption.get("algorithm")!="m.megolm.v1.aes-sha2"):
                     raise Rejected("Encrypted Matrix rooms require a qualified crypto adapter")
         except Exception:
             self.token = None
@@ -139,8 +144,8 @@ class MatrixAdapter:
             raise Rejected("Case dispatch differs from the configured account or explicit Matrix route")
         return self.token
 
-    async def _send_case_message(self, account, route, *, transaction_id, content, before_send):
-        """Bound plaintext Case transport. The caller retains and admits the exact intent."""
+    async def _send_case_message(self, account, route, *, transaction_id, content, before_send, seal_ciphertext=None):
+        """Bound Case transport using the explicitly selected room security profile."""
         token = self._case_route(account, route)
         homeserver, room = account["homeserver"], route["room_id"]
         encoded_room = quote(room, safe="")
@@ -154,20 +159,30 @@ class MatrixAdapter:
             raise Rejected("Matrix Case dispatch requires the exact joined room")
         encryption = await self._call_pinned(homeserver, token, "GET",
             f"/rooms/{encoded_room}/state/m.room.encryption", missing_ok=True, case_state=True)
-        if encryption is not _CASE_STATE_ABSENT:
+        event_type="m.room.message"
+        if seal_ciphertext is not None:
+            if (room not in self.encrypted_case_rooms or not isinstance(encryption,dict)
+                    or encryption.get("algorithm")!="m.megolm.v1.aes-sha2"):
+                raise Rejected("The reviewed encrypted Case route requires its original Megolm room")
+            event_type="m.room.encrypted"
+        elif encryption is not _CASE_STATE_ABSENT or room in self.encrypted_case_rooms:
             raise Rejected("Encrypted Matrix rooms require a qualified crypto adapter")
         power = await self._call_pinned(homeserver, token, "GET", f"/rooms/{encoded_room}/state/m.room.power_levels")
         if not isinstance(power, dict) or not isinstance(power.get("users", {}), dict) or not isinstance(power.get("events", {}), dict):
             raise Rejected("Matrix Case dispatch power levels could not be established")
         actual = power.get("users", {}).get(account["account_id"], power.get("users_default", 0))
-        required = power.get("events", {}).get("m.room.message", power.get("events_default", 0))
+        required = power.get("events", {}).get(event_type, power.get("events_default", 0))
         if type(actual) is not int or type(required) is not int or actual < required:
             raise Rejected("Matrix account may not send the reviewed Case message")
         if self._case_route(account, route) != token:
             raise Rejected("Matrix credential changed during Case dispatch preflight")
+        if seal_ciphertext is not None:
+            content=await seal_ciphertext()
+            if self._case_route(account, route)!=token:
+                raise Rejected("Matrix credential changed while encrypting the Case dispatch")
         before_send()
         data = await self._call_pinned(homeserver, token, "PUT",
-            f"/rooms/{encoded_room}/send/m.room.message/{quote(transaction_id, safe='')}",
+            f"/rooms/{encoded_room}/send/{event_type}/{quote(transaction_id, safe='')}",
             content=content, content_type="application/json")
         reference = data.get("event_id") if isinstance(data, dict) else None
         if (not isinstance(reference, str) or not reference.startswith("$") or len(reference) < 2

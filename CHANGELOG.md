@@ -4,6 +4,10 @@
 
 ### Added
 
+- Keep the reviewed Matrix transport mode and exact outbound Case ciphertext
+  in the Frank journal before sending. Recovery keeps the same room, device,
+  correlation and encrypted transaction bytes.
+
 - Add private Case evidence adapters for the Frank journal and authenticated
   Matrix original events. Service can bind delivery and replies to the exact
   authorized Case revision without opening a Frank writer.

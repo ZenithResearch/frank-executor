@@ -51,6 +51,8 @@ class Journal:
             CREATE TABLE IF NOT EXISTS connector_result_exchange(id INTEGER PRIMARY KEY AUTOINCREMENT,effect_key TEXT NOT NULL,selector_sha256 TEXT NOT NULL,selector BLOB NOT NULL,mode TEXT NOT NULL,renewal_of TEXT,envelope BLOB,UNIQUE(effect_key,selector_sha256));
             CREATE TABLE IF NOT EXISTS case_matrix_dispatches(delivery_id TEXT PRIMARY KEY,slot TEXT NOT NULL,intent TEXT NOT NULL,intent_sha256 TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('intent','unknown','acknowledged','superseded')),ack TEXT,ack_sha256 TEXT,homeserver_id TEXT NOT NULL,room_id TEXT NOT NULL,event_id TEXT,UNIQUE(homeserver_id,room_id,event_id));
             CREATE INDEX IF NOT EXISTS case_matrix_dispatch_slot ON case_matrix_dispatches(slot,state);
+            CREATE TABLE IF NOT EXISTS case_matrix_transport(delivery_id TEXT PRIMARY KEY,intent_sha256 TEXT NOT NULL,mode TEXT NOT NULL CHECK (mode IN ('plaintext','megolm')),policy_sha256 TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS case_matrix_ciphertexts(delivery_id TEXT PRIMARY KEY,intent_sha256 TEXT NOT NULL,policy_sha256 TEXT NOT NULL,ciphertext TEXT NOT NULL,ciphertext_sha256 TEXT NOT NULL);
             """
             for statement in statements.split(";"):
                 if statement.strip():
@@ -153,7 +155,7 @@ class Journal:
                 == 1
             )
 
-    def retain_case_matrix_intent(self, intent):
+    def retain_case_matrix_intent(self, intent, *, transport=None):
         delivery, slot = intent["delivery_id"], intent["slot"]
         raw, hashed = canonical(intent).decode(), digest(intent)
         route = intent["owner_scope"]["route"]
@@ -163,6 +165,11 @@ class Journal:
             if saved is not None:
                 if (saved["intent"], saved["intent_sha256"]) != (raw, hashed):
                     raise Rejected("Case Matrix delivery identity reused with different intent")
+                retained = db.execute("SELECT mode,policy_sha256 FROM case_matrix_transport WHERE delivery_id=? AND intent_sha256=?",
+                                      (delivery, hashed)).fetchone()
+                if ((retained is not None and tuple(retained)!=transport)
+                        or (retained is None and transport is not None and transport[0]!="plaintext")):
+                    raise Rejected("Original Case Matrix transport policy differs")
                 return hashed
             unresolved = db.execute("SELECT 1 FROM case_matrix_dispatches WHERE slot=? AND state='unknown'", (slot,)).fetchone()
             if unresolved is not None:
@@ -170,11 +177,42 @@ class Journal:
             db.execute("UPDATE case_matrix_dispatches SET state='superseded' WHERE slot=? AND state='intent'", (slot,))
             db.execute("INSERT INTO case_matrix_dispatches VALUES (?,?,?,?,'intent',NULL,NULL,?,?,NULL)",
                        (delivery, slot, raw, hashed, route["homeserver_id"], route["room_id"]))
+            if transport is not None:
+                db.execute("INSERT INTO case_matrix_transport VALUES (?,?,?,?)",(delivery,hashed,*transport))
         return hashed
 
     def case_matrix_delivery(self, delivery_id, intent_sha256):
         with self.connection() as db:
             return self._read_case_matrix_delivery(db, delivery_id, intent_sha256)
+
+    def require_case_matrix_transport(self, delivery_id, intent_sha256, mode, policy_sha256):
+        with self.connection() as db:
+            row=db.execute("SELECT intent_sha256,mode,policy_sha256 FROM case_matrix_transport WHERE delivery_id=?",
+                           (delivery_id,)).fetchone()
+            if ((row is not None and tuple(row)!=(intent_sha256,mode,policy_sha256))
+                    or (row is None and mode!="plaintext")):
+                raise Rejected("Original Case Matrix transport policy differs")
+
+    def case_matrix_ciphertext(self, delivery_id, intent_sha256, policy_sha256, *, ciphertext=None):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = self._read_case_matrix_delivery(db, delivery_id, intent_sha256)
+            row = db.execute("SELECT intent_sha256,policy_sha256,ciphertext,ciphertext_sha256 FROM case_matrix_ciphertexts WHERE delivery_id=?",
+                             (delivery_id,)).fetchone()
+            if row is not None:
+                if ((row["intent_sha256"],row["policy_sha256"])!=(intent_sha256,policy_sha256)
+                        or digest(json.loads(row["ciphertext"]))!=row["ciphertext_sha256"]
+                        or canonical(json.loads(row["ciphertext"])).decode()!=row["ciphertext"]):
+                    raise Rejected("Retained Case Matrix ciphertext or crypto binding changed")
+                return row["ciphertext"].encode()
+            if ciphertext is None:
+                return None
+            if saved["state"]!="intent":
+                raise Rejected("Cannot create ciphertext after a Case Matrix send was admitted")
+            text=canonical(ciphertext).decode()
+            db.execute("INSERT INTO case_matrix_ciphertexts VALUES (?,?,?,?,?)",
+                       (delivery_id,intent_sha256,policy_sha256,text,digest(ciphertext)))
+            return text.encode()
 
     @classmethod
     def _read_case_matrix_delivery(cls, db, delivery_id, intent_sha256):

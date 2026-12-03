@@ -77,7 +77,8 @@ class MockMatrix:
             if self.late_change:
                 self.late_change()
             return httpx.Response(200, json={"events_default": 50, "users": {ACCOUNT["account_id"]: 50 if self.can_send else 0}})
-        assert request.method == "PUT" and "/send/m.room.message/" in path
+        event_type = "m.room.encrypted" if self.encrypted else "m.room.message"
+        assert request.method == "PUT" and f"/send/{event_type}/" in path
         assert request.headers["content-type"] == "application/json"
         if self.on_put:
             self.on_put()
@@ -105,8 +106,9 @@ def fixture(tmp_path):
 
     path = tmp_path / "frank.db"
 
-    def dispatcher(account=ACCOUNT):
-        return CaseMatrixDispatcher(Journal(path), adapter, account=account, current_owner_scope=owner, clock=lambda: now[0])
+    def dispatcher(account=ACCOUNT, case_encryption=None):
+        return CaseMatrixDispatcher(Journal(path), adapter, account=account, current_owner_scope=owner, clock=lambda: now[0],
+                                    case_encryption=case_encryption)
 
     arun(adapter.connect())
     mock.requests.clear()
@@ -168,6 +170,49 @@ def test_lost_reply_requires_explicit_byte_identical_recovery_after_restart(fixt
     receipt = arun(revived.recover(intent))
     assert receipt["event_id"] == "$fixture-event-0"
     assert mock.puts[0] == mock.puts[1] and len(mock.effects) == 1
+
+
+def test_encrypted_dispatch_retains_ciphertext_before_send_and_keeps_it_on_restart(fixture):
+    mock, dispatcher, current, _, path = fixture
+    mock.encrypted=True
+    matrix=dispatcher()._matrix
+    matrix.encrypted_case_rooms=frozenset({ROOM})
+    calls=[]
+
+    class ApprovedCrypto:
+        async def encrypt(self, selection):
+            calls.append(selection)
+            return {"account":selection["account"],"room_id":ROOM,"transaction_id":selection["transaction_id"],
+                    "intent_sha256":selection["intent_sha256"],"ciphertext":{"algorithm":"m.megolm.v1.aes-sha2",
+                    "device_id":ACCOUNT["device_id"],"ciphertext":"secure-fixture","sender_key":"sender-key","session_id":"session"}}
+
+    crypto=ApprovedCrypto()
+    start=dispatcher(case_encryption=crypto)
+    intent=start.prepare(current[0],MESSAGE)
+    arun(matrix.connect())
+    assert not calls and not mock.puts
+    mock.lost=True
+
+    def committed_ciphertext():
+        mode,policy_sha256=start._transport(current[0]["route"])
+        assert mode=="megolm"
+        retained=Journal(path).case_matrix_ciphertext(intent.delivery_id,intent.intent_sha256,policy_sha256)
+        assert MESSAGE.encode() not in retained and b"secure-fixture" in retained
+
+    mock.on_put=committed_ciphertext
+    with pytest.raises(UnknownOutcome):
+        arun(start.dispatch(intent))
+    matrix.encrypted_case_rooms=frozenset()
+    with pytest.raises(Rejected,match="transport policy differs"):
+        arun(dispatcher(case_encryption=crypto).recover(intent))
+    matrix.encrypted_case_rooms=frozenset({ROOM})
+    with pytest.raises(Rejected,match="qualified crypto port"):
+        arun(dispatcher().recover(intent))
+    assert len(calls)==len(mock.puts)==1
+    assert calls[0]["content"][CASE_DISPATCH_MSGTYPE]["correlation_id"]==intent.correlation_id
+    assert arun(dispatcher(case_encryption=crypto).recover(intent))["event_id"]=="$fixture-event-0"
+    assert mock.puts[0]==mock.puts[1] and b"/m.room.encrypted/" in mock.puts[0][0]
+    assert len(calls)==len(mock.effects)==1
 
 
 @pytest.mark.parametrize("changed", ["plan", "proposal", "node", "route-revision", "recipient", "response-schema",
