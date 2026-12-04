@@ -34,12 +34,16 @@ qualified crypto adapter.
 
 ## Install and verify
 
-Use Python3.12 and the matching public `process-runtime==0.1.0` distribution, which
-includes `process_runtime_client`. For reviewed sibling source checkouts:
+Use Python 3.12 and the matching public `process-runtime==0.1.0` distribution, which
+includes `process_runtime_client`. The optional Case proposal, Matrix and Anima
+modules also use the real `service-management` package. Install the exact reviewed
+Service build separately when using those modules or running the full source suite.
+The [public source workflow](.github/workflows/public-source.yml) pins the
+matching Runtime and Service source revisions. For those reviewed sibling checkouts:
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ../process-runtime -e '.[test]'
+.venv/bin/python -m pip install -e ../process-runtime -e ../service-management -e '.[test]'
 .venv/bin/python -m pytest -q --basetemp="${TMPDIR:-/tmp}/frank-owned-tests"
 ```
 
