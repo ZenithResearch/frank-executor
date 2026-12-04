@@ -49,6 +49,10 @@ class Journal:
             CREATE TABLE IF NOT EXISTS connector_captures(effect_key TEXT PRIMARY KEY,work_sha256 TEXT NOT NULL,policy TEXT NOT NULL,body TEXT NOT NULL,body_sha256 TEXT NOT NULL,payload_sha256 TEXT NOT NULL,resource TEXT NOT NULL,provenance TEXT NOT NULL,provenance_sha256 TEXT NOT NULL,original TEXT NOT NULL,original_sha256 TEXT NOT NULL,integration_id TEXT NOT NULL,event_id TEXT NOT NULL,UNIQUE(integration_id,event_id));
             CREATE TABLE IF NOT EXISTS connector_rejected_ingress(effect_key TEXT PRIMARY KEY,work_sha256 TEXT NOT NULL,policy TEXT NOT NULL,body TEXT NOT NULL,provenance TEXT NOT NULL,original TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS connector_result_exchange(id INTEGER PRIMARY KEY AUTOINCREMENT,effect_key TEXT NOT NULL,selector_sha256 TEXT NOT NULL,selector BLOB NOT NULL,mode TEXT NOT NULL,renewal_of TEXT,envelope BLOB,UNIQUE(effect_key,selector_sha256));
+            CREATE TABLE IF NOT EXISTS case_matrix_dispatches(delivery_id TEXT PRIMARY KEY,slot TEXT NOT NULL,intent TEXT NOT NULL,intent_sha256 TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('intent','unknown','acknowledged','superseded')),ack TEXT,ack_sha256 TEXT,homeserver_id TEXT NOT NULL,room_id TEXT NOT NULL,event_id TEXT,UNIQUE(homeserver_id,room_id,event_id));
+            CREATE INDEX IF NOT EXISTS case_matrix_dispatch_slot ON case_matrix_dispatches(slot,state);
+            CREATE TABLE IF NOT EXISTS case_matrix_transport(delivery_id TEXT PRIMARY KEY,intent_sha256 TEXT NOT NULL,mode TEXT NOT NULL CHECK (mode IN ('plaintext','megolm')),policy_sha256 TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS case_matrix_ciphertexts(delivery_id TEXT PRIMARY KEY,intent_sha256 TEXT NOT NULL,policy_sha256 TEXT NOT NULL,ciphertext TEXT NOT NULL,ciphertext_sha256 TEXT NOT NULL);
             """
             for statement in statements.split(";"):
                 if statement.strip():
@@ -150,6 +154,125 @@ class Journal:
                 ).rowcount
                 == 1
             )
+
+    def retain_case_matrix_intent(self, intent, *, transport=None):
+        delivery, slot = intent["delivery_id"], intent["slot"]
+        raw, hashed = canonical(intent).decode(), digest(intent)
+        route = intent["owner_scope"]["route"]
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute("SELECT intent,intent_sha256 FROM case_matrix_dispatches WHERE delivery_id=?", (delivery,)).fetchone()
+            if saved is not None:
+                if (saved["intent"], saved["intent_sha256"]) != (raw, hashed):
+                    raise Rejected("Case Matrix delivery identity reused with different intent")
+                retained = db.execute("SELECT mode,policy_sha256 FROM case_matrix_transport WHERE delivery_id=? AND intent_sha256=?",
+                                      (delivery, hashed)).fetchone()
+                if ((retained is not None and tuple(retained)!=transport)
+                        or (retained is None and transport is not None and transport[0]!="plaintext")):
+                    raise Rejected("Original Case Matrix transport policy differs")
+                return hashed
+            unresolved = db.execute("SELECT 1 FROM case_matrix_dispatches WHERE slot=? AND state='unknown'", (slot,)).fetchone()
+            if unresolved is not None:
+                raise Rejected("An original Case Matrix delivery is unresolved for this release and node")
+            db.execute("UPDATE case_matrix_dispatches SET state='superseded' WHERE slot=? AND state='intent'", (slot,))
+            db.execute("INSERT INTO case_matrix_dispatches VALUES (?,?,?,?,'intent',NULL,NULL,?,?,NULL)",
+                       (delivery, slot, raw, hashed, route["homeserver_id"], route["room_id"]))
+            if transport is not None:
+                db.execute("INSERT INTO case_matrix_transport VALUES (?,?,?,?)",(delivery,hashed,*transport))
+        return hashed
+
+    def case_matrix_delivery(self, delivery_id, intent_sha256):
+        with self.connection() as db:
+            return self._read_case_matrix_delivery(db, delivery_id, intent_sha256)
+
+    def require_case_matrix_transport(self, delivery_id, intent_sha256, mode, policy_sha256):
+        with self.connection() as db:
+            row=db.execute("SELECT intent_sha256,mode,policy_sha256 FROM case_matrix_transport WHERE delivery_id=?",
+                           (delivery_id,)).fetchone()
+            if ((row is not None and tuple(row)!=(intent_sha256,mode,policy_sha256))
+                    or (row is None and mode!="plaintext")):
+                raise Rejected("Original Case Matrix transport policy differs")
+
+    def case_matrix_ciphertext(self, delivery_id, intent_sha256, policy_sha256, *, ciphertext=None):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            saved = self._read_case_matrix_delivery(db, delivery_id, intent_sha256)
+            row = db.execute("SELECT intent_sha256,policy_sha256,ciphertext,ciphertext_sha256 FROM case_matrix_ciphertexts WHERE delivery_id=?",
+                             (delivery_id,)).fetchone()
+            if row is not None:
+                if ((row["intent_sha256"],row["policy_sha256"])!=(intent_sha256,policy_sha256)
+                        or digest(json.loads(row["ciphertext"]))!=row["ciphertext_sha256"]
+                        or canonical(json.loads(row["ciphertext"])).decode()!=row["ciphertext"]):
+                    raise Rejected("Retained Case Matrix ciphertext or crypto binding changed")
+                return row["ciphertext"].encode()
+            if ciphertext is None:
+                return None
+            if saved["state"]!="intent":
+                raise Rejected("Cannot create ciphertext after a Case Matrix send was admitted")
+            text=canonical(ciphertext).decode()
+            db.execute("INSERT INTO case_matrix_ciphertexts VALUES (?,?,?,?,?)",
+                       (delivery_id,intent_sha256,policy_sha256,text,digest(ciphertext)))
+            return text.encode()
+
+    @classmethod
+    def _read_case_matrix_delivery(cls, db, delivery_id, intent_sha256):
+        saved = db.execute("SELECT * FROM case_matrix_dispatches WHERE delivery_id=?", (delivery_id,)).fetchone()
+        if saved is None or saved["intent_sha256"] != intent_sha256:
+            raise Rejected("Original Case Matrix delivery intent does not match")
+        intent = json.loads(saved["intent"])
+        ack = json.loads(saved["ack"]) if saved["ack"] is not None else None
+        route = intent["owner_scope"]["route"]
+        if (canonical(intent).decode() != saved["intent"] or digest(intent) != intent_sha256
+                or intent["delivery_id"] != delivery_id or intent["slot"] != saved["slot"]
+                or [route["homeserver_id"], route["room_id"]] != [saved["homeserver_id"], saved["room_id"]]
+                or (ack is not None) != (saved["state"] == "acknowledged")
+                or (ack is not None and (canonical(ack).decode() != saved["ack"]
+                    or digest(ack) != saved["ack_sha256"] or ack["event_id"] != saved["event_id"]))):
+            raise Rejected("Retained Case Matrix delivery digest mismatch")
+        if ack is not None:
+            cls._check_case_matrix_ack(intent, intent_sha256, ack)
+        return {"intent": intent, "state": saved["state"], "ack": ack}
+
+    @staticmethod
+    def _check_case_matrix_ack(intent, intent_sha256, ack):
+        route = intent["owner_scope"]["route"]
+        expected = {"schema": "frank.case-matrix-ack.v1", "delivery_id": intent["delivery_id"],
+                    "correlation_id": intent["correlation_id"], "intent_sha256": intent_sha256,
+                    "homeserver_id": route["homeserver_id"], "room_id": route["room_id"]}
+        if (not isinstance(ack, dict) or set(ack) != expected.keys() | {"event_id"}
+                or any(ack[key] != value for key, value in expected.items())
+                or not isinstance(ack["event_id"], str) or not ack["event_id"].startswith("$")):
+            raise Rejected("Case Matrix acknowledgement differs from the exact retained delivery")
+
+    def begin_case_matrix_dispatch(self, delivery_id, intent_sha256):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute("UPDATE case_matrix_dispatches SET state='unknown' "
+                              "WHERE delivery_id=? AND intent_sha256=? AND state='intent'",
+                              (delivery_id, intent_sha256)).rowcount == 1
+
+    def acknowledge_case_matrix_delivery(self, delivery_id, intent_sha256, ack):
+        raw, ack_sha256 = canonical(ack).decode(), digest(ack)
+        try:
+            with self.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                saved = db.execute("SELECT state,intent,ack FROM case_matrix_dispatches WHERE delivery_id=? AND intent_sha256=?",
+                                   (delivery_id, intent_sha256)).fetchone()
+                if saved is None or saved["state"] not in {"unknown", "acknowledged"}:
+                    raise Rejected("Case Matrix acknowledgement requires an admitted delivery")
+                intent = json.loads(saved["intent"])
+                if digest(intent) != intent_sha256:
+                    raise Rejected("Retained Case Matrix delivery digest mismatch")
+                self._check_case_matrix_ack(intent, intent_sha256, ack)
+                if saved["state"] == "acknowledged":
+                    if saved["ack"] != raw:
+                        raise Rejected("Matrix returned a different acknowledgement for the original delivery")
+                    return
+                db.execute("UPDATE case_matrix_dispatches SET state='acknowledged',ack=?,ack_sha256=?,event_id=? "
+                           "WHERE delivery_id=? AND intent_sha256=? AND state='unknown'",
+                           (raw, ack_sha256, ack["event_id"], delivery_id, intent_sha256))
+        except sqlite3.IntegrityError:
+            raise Rejected("Matrix acknowledgement event already belongs to a different Case delivery") from None
 
     def seen_event(self, result):
         with self.connection() as db:

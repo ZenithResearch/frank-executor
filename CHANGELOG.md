@@ -4,6 +4,29 @@
 
 ### Added
 
+- Run a privately reviewed Case Matrix transaction through Frank — recheck
+  current Service admission and the live Matrix device and room before sending
+  exact retained bytes or resolving an uncertain original.
+
+- Keep the reviewed Matrix transport mode and exact outbound Case ciphertext
+  in the Frank journal before sending. Recovery keeps the same room, device,
+  correlation and encrypted transaction bytes.
+
+- Add private Case evidence adapters for the Frank journal and authenticated
+  Matrix original events. Service can bind delivery and replies to the exact
+  authorized Case revision without opening a Frank writer.
+
+- Retain exact Case-scoped Matrix dispatch intent and account binding. An
+  explicit retry reuses the original transaction and correlation, and the
+  retained Matrix acknowledgement records delivery separately from work.
+
+- Verify retained Procedure files, the reviewed process pin and the Frank
+  manifest before assembling a guarded Case proposal. A generated proposal
+  binds the exact Procedure publication for independent Service verification
+  and keeps its original command identity for result recovery.
+- Include the proposed node-to-step support mapping in the generated command
+  so Service can verify and retain it before release.
+
 - Add a fixed, owner-reviewable mock execution binding for the Anima transport
   proof and reject any mock artifact that omits its exact test label.
 

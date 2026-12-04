@@ -18,6 +18,8 @@ import sys
 import threading
 import time
 
+from process_runtime_client.client import RuntimeClientError
+
 from .model import Rejected, canonical, decode_json
 from .runtime import ContractValidator
 
@@ -25,6 +27,8 @@ QUERY_OPERATIONS = frozenset({
     "process.get", "work.list", "events.list", "attempt.get", "output.get", "run.get",
     "artifact.get", "version.get", "receipt.get",
 })
+WALLET_COMMAND_PROFILE = "castalia.wallet-service-command.v1"
+WALLET_OBSERVATION_PROFILE = "castalia.wallet-service-command.runtime-owner-observation.v1"
 MAX_EXECUTABLE_BYTES = 64 * 1024 * 1024
 MAX_CONFIGURATION_BYTES = 65_536
 MAX_AUTHORITY_BYTES = 4_400_000
@@ -43,6 +47,22 @@ def _deny():
 
 def _hex(value, size):
     return type(value) is str and len(value) == size and all(c in "0123456789abcdef" for c in value)
+
+
+def _runtime_observation_scope(scope):
+    """Validate the Wallet producer's closed scope through Runtime's owner contract."""
+    if type(scope) is not dict or set(scope) != {"expected_store", "pin", "run_id"}:
+        raise _deny()
+    try:
+        from process_runtime_client.owner import validate_owner_wire
+
+        validate_owner_wire({"schema": "owner.runtime-query.v1", "operation": "run.observation",
+                             "request_id": "workspace-profile-scope", "expected_store": scope["expected_store"],
+                             "payload": {"run_id": scope["run_id"], "pin": scope["pin"],
+                                         "expected_run_version": None}}, "query")
+    except (ImportError, RuntimeClientError):
+        raise _deny() from None
+    return scope
 
 
 @dataclass(frozen=True)
@@ -620,12 +640,19 @@ class WalletCallAuthority(_PinnedCommand):
         raw = super()._check_profile()
         try:
             value = decode_json(raw)
-            if (type(value) is not dict or set(value) != {
-                    "schema", "native_configuration", "native_configuration_sha256", "wallet_root",
-                    "application", "store_binding", "expected_state"}
-                    or value["schema"] != "castalia.wallet-service-command.v1"
-                    or value["application"] != "runtime"):
+            fields = {"schema", "native_configuration", "native_configuration_sha256", "wallet_root",
+                      "application", "store_binding", "expected_state"}
+            if type(value) is not dict or value.get("application") != "runtime":
                 raise _deny()
+            schema = value.get("schema")
+            if schema == WALLET_COMMAND_PROFILE and set(value) == fields:
+                return
+            if schema != WALLET_OBSERVATION_PROFILE or set(value) != fields | {"runtime_observation"}:
+                raise _deny()
+            # The successor wrapper can carry a pinned Runtime read scope. This
+            # is configuration inspection; _acquire still selects its original
+            # exact, legacy Runtime request kinds, operations and modes.
+            _runtime_observation_scope(value["runtime_observation"])
         except (ValueError, KeyError, TypeError):
             raise _deny() from None
 

@@ -14,6 +14,19 @@ from frank_executor.workspace_cli import (
 )
 
 
+OBSERVATION = {
+    "expected_store": {"store_id": "123e4567-e89b-42d3-a456-426614174000",
+                       "dataset_epoch": "d2483146-3f67-4d03-ac20-b6615be6dc8c"},
+    "pin": {"process_id": "fixture-process", "process_version": "fixture-v1", "compilation_hash": "a" * 64},
+    "run_id": "fixture-run",
+}
+OBSERVATION_PINS = {
+    "store.describe": "c9d58184aeb39d8e4114961b56e8d7022560add463a4ce332be56f312ba64559",
+    "version.graph": "adb729fdd5dec49394cba9d7b5c4039e6448fe632f6a746411b72d45f1188604",
+    "run.observation": "a6cd76972a80cf45522e83e1db077d70b7cae386f2f127dc78f43030d866b70b",
+}
+
+
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -31,10 +44,12 @@ def selected(path):
     return {"path":str(path), "sha256":sha(path.read_bytes())}
 
 
-def fixtures(tmp_path):
+def fixtures(tmp_path, *, observation_transition=None, provider=False):
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
     tmp_path.chmod(0o700)
     (tmp_path/"data").mkdir(mode=0o700)
     executable=write(tmp_path/"native/castalia-wallet-service", b"inspected unit artifact", 0o500)
+    verifier=write(tmp_path/"native/process-runtime-secs-check", b"inspected verifier fixture", 0o500)
     public="ab"*32
     holder={"schema":"castalia.wallet-service-custody-state.v1", "store_id":"a"*32,
         "subject_id":"service:frank-workspace", "purpose":"secs-service-holder-proof.v1",
@@ -44,11 +59,30 @@ def fixtures(tmp_path):
         "not_before":90, "not_after":999999, "revoked_at":None,
         "previous_state_sha256":"b"*64, "owner_input_sha256":"c"*64}
     issuer={"node_id":"node:workspace-command-issuer", "key_id":"issuer:workspace-command-v1", "public_key_hex":"cd"*32}
-    names=[("process.draft.put","processes/","prefix"), ("process.publish","processes/","prefix"),
-           ("process.get","processes/","prefix"), ("version.get","versions/","prefix"), ("events.list","events","exact")]
-    def generation(generation, start, end, h, predecessor=None):
+    authoring=[("process.draft.put","processes/","prefix"), ("process.publish","processes/","prefix"),
+               ("process.get","processes/","prefix"), ("version.get","versions/","prefix"), ("events.list","events","exact")]
+    handoff = "b" * 64
+    run_id = f"handoff-{handoff[:48]}"
+    provider_names = [
+        ("handoff.consume", f"handoffs/{handoff}", "exact"), ("run.create", f"runs/{run_id}", "exact"),
+        ("run.get", f"runs/{run_id}", "exact"), ("actor.register", "actors/actor", "exact"),
+        ("work.list", "actors/actor/work", "exact"), ("artifact.put", "artifacts/", "prefix"),
+        ("artifact.get", "artifacts/", "prefix"), ("receipt.get", "receipts/", "prefix"),
+        *((op, f"runs/{run_id}/steps/", "prefix") for op in (
+            "executor.claim", "executor.heartbeat", "executor.complete", "executor.fail", "executor.release",
+            "executor.effect.intent", "executor.effect.dispatch", "executor.effect.observe", "output.get", "attempt.get",
+        )),
+    ]
+
+    def generation(generation, start, end, h, predecessor, *, scope):
         base=tmp_path/"authority" if generation==1 else tmp_path/"authority/renewals"/str(generation)
         configs=base/"config"
+        provider_generation = provider and generation > 1
+        names = authoring + (provider_names if provider_generation else [])
+        if scope is not None:
+            names += [("store.describe", "store", "exact"),
+                      ("version.graph", f"versions/{scope['pin']['process_version']}/graph", "exact"),
+                      ("run.observation", f"runs/{scope['run_id']}/observation", "exact")]
         pin={"schema":"secs.wallet-current-startup-pin.v2", "store_id":h["store_id"],
             "minimum_state_revision":h["state_revision"], "minimum_key_generation":h["key_generation"],
             "expected_wallet_reference_sha256":str(generation)*64}
@@ -65,18 +99,22 @@ def fixtures(tmp_path):
             "wallet_root":native["wallet_root"], "store_binding":{k:h[k] for k in ("store_id","subject_id","application","purpose")},
             "expected_state":{"state_revision":h["state_revision"], "state_sha256":sha(canonical(h))}}
         wallet["store_binding"]["minimum_revision"]=h["state_revision"]
+        if scope is not None:
+            wallet["schema"] = "castalia.wallet-service-command.runtime-owner-observation.v1"
+            wallet["runtime_observation"] = scope
         wallet_path=write(configs/"wallet-command.json",wallet)
-        policy={"schema":"runtime.receiver-policy.v1", "audience":"runtime:v1",
+        policy={"schema":"runtime.receiver-policy.v1", "audience":"runtime://receiver-local",
             "keys":[{"key_id":issuer["key_id"], "public_key_hex":issuer["public_key_hex"],
                 "status":"active", "production_authority":True, "not_before":start, "not_after":end, "revoked_at":None}],
-            "descriptors":[{"operation":"runtime."+n+".v1", "fingerprint":"f"*64, "handler_id":"handler:"+n} for n,_,_ in names],
+            "descriptors":[{"operation":"runtime."+n+".v1", "fingerprint":OBSERVATION_PINS.get(n, "f"*64),
+                            "handler_id":("process-runtime.v1:" if n in OBSERVATION_PINS else "handler:")+n} for n,_,_ in names],
             "permissions":[{"subject_id":h["subject_id"],"key_id":h["key_id"],"operation":"runtime."+n+".v1",
                 "resource":resource,"resource_match":kind,"effect":"allow","active":True,
                 "not_before_ms":start*1000,"not_after_ms":end*1000} for n,resource,kind in names],
             "revoked_subject_keys":[]}
         policy_path=write(configs/"runtime-policy.json",policy)
         receiver={"schema":"runtime.receiver-configuration.v1", "audience":policy["audience"],
-            "native_verifier":{"executable":str(tmp_path/"native/process-runtime-secs-check"),"sha256":"e"*64},
+            "native_verifier":{"executable":str(verifier),"sha256":sha(verifier.read_bytes())},
             "policy_file":str(policy_path)}
         write(configs/"runtime-receiver.json",receiver)
         receipt={"schema":"castalia.wallet-workspace-setup-complete.v1" if generation==1 else "castalia.wallet-workspace-renewal-complete.v1",
@@ -87,6 +125,11 @@ def fixtures(tmp_path):
             "journal_capacity":"local_review_pilot_512","scope":"five authoring/catalog operations in one isolated Runtime store; events are store scoped",
             "activation":False,"service_started":False,"runtime_store_initialized":False,"process_created":False,"run_created":False}
         if predecessor:receipt["previous_complete"]=predecessor
+        if provider_generation:
+            receipt.update(scope="finite Frank Hermes pilot for one exact handoff, derived Run and Actor; authoring/catalog retained",
+                           actor_id="actor", run_id=run_id, handoff_id=handoff)
+        if scope is not None:
+            receipt["runtime_observation"] = scope
         complete=write(base/"COMPLETE.json",receipt)
         master={"schema":"frank.workspace.v1", "runtime_endpoint":"http://127.0.0.1:8292",
             "journal":str(tmp_path/"data/frank-workspace.db"),"wallet":{"executable":str(executable),
@@ -94,12 +137,23 @@ def fixtures(tmp_path):
                 "configuration_sha256":sha(wallet_path.read_bytes())}}
         master_path=write(tmp_path/("master-"+str(generation)+".json"),master)
         return complete,master_path
-    old_receipt,old_master=generation(1,100,1000,holder)
-    newer=copy.deepcopy(holder);newer.update(state_revision=3,published_at=1100,
-        previous_state_sha256=sha(canonical(holder)),owner_input_sha256="d"*64)
-    new_receipt,new_master=generation(2,1100,2000,newer,selected(old_receipt))
+    scopes = [None] * (2 if provider else 1)
+    if observation_transition in {"rollback", "refresh"}:
+        scopes.append(OBSERVATION)
+    scopes.append(OBSERVATION if observation_transition in {"enable", "refresh"} else None)
+    generations = []
+    for index, scope in enumerate(scopes, start=1):
+        start = index * 1000 - 900
+        previous = selected(generations[-1][0]) if generations else None
+        if previous:
+            holder = {**holder, "state_revision": holder["state_revision"] + 1, "published_at": start,
+                      "previous_state_sha256": sha(canonical(holder)), "owner_input_sha256": "d" * 64}
+        generations.append(generation(index, start, start + 900, holder, previous, scope=scope))
+    (old_receipt,old_master),(new_receipt,new_master) = generations[-2:]
     descriptor={"schema":"frank.workspace-migration.v1","previous_configuration":selected(old_master),
         "previous_complete":selected(old_receipt),"renewed_complete":selected(new_receipt)}
+    if observation_transition == "rollback":
+        descriptor.update(schema="frank.workspace-observation-rollback.v1", runtime_observation=copy.deepcopy(OBSERVATION))
     profile=load_profile(str(new_master),sha(new_master.read_bytes()))
     old_profile=load_profile(str(old_master),sha(old_master.read_bytes()))
     journal=Journal(profile.value["journal"]);bind_journal(old_profile,journal)
@@ -154,6 +208,95 @@ def test_migration_rejects_composition_retarget_without_changing_binding(tmp_pat
 def update_receipt(descriptor, callback):
     p=Path(descriptor["renewed_complete"]["path"]);value=json.loads(p.read_bytes());callback(value);write(p,value)
     descriptor["renewed_complete"]=selected(p)
+
+
+@pytest.mark.parametrize("provider", [False, True], ids=["authoring", "provider"])
+@pytest.mark.parametrize("transition", ["enable", "refresh", "rollback"])
+def test_observation_handoff_preserves_exact_settled_command_and_receipt(tmp_path, monkeypatch, provider, transition):
+    profile, descriptor, journal = fixtures(tmp_path, observation_transition=transition, provider=provider)
+    selection = descriptor["previous_configuration"]
+    predecessor = load_profile(selection["path"], selection["sha256"])
+    command = {"request_id": "legacy-reviewed", "operation": "actor.register" if provider else "process.draft.put"}
+    journal.command(command)
+    journal.command_result("legacy-reviewed", {"receipt": "legacy exact observed result"})
+    original = journal.saved_command("legacy-reviewed")
+    monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: pytest.fail("migration launched Wallet"))
+    monkeypatch.setattr("frank_executor.workspace_cli.RuntimeClient",
+                        lambda *args, **kwargs: pytest.fail("migration opened Runtime HTTP"))
+    result = invoke(profile, descriptor)
+    assert result["commands_preserved"] and not result["duplicate"]
+    assert invoke(profile, descriptor) == {**result, "duplicate": True}
+    assert journal.saved_command("legacy-reviewed") == original
+    bind_journal(profile, journal)
+    with pytest.raises(Rejected, match="another configuration"):
+        bind_journal(predecessor, journal)
+
+
+@pytest.mark.parametrize("change", ["extra-read", "scope-prefix", "different-version-resource", "different-handler",
+                                     "different-descriptor-pin", "legacy-provider-run", "legacy-order", "fake-helper"])
+def test_observation_handoff_rejects_rehashed_deltas_and_preserves_the_bound_journal(tmp_path, change):
+    profile, descriptor, journal = fixtures(tmp_path, observation_transition="enable", provider=True)
+    files = Path(descriptor["renewed_complete"]["path"]).parent / "config"
+    if change == "fake-helper":
+        replacement = write(tmp_path / "native/replacement", b"different executable with old grant pins", 0o500)
+        replacement.replace(tmp_path / "native/process-runtime-secs-check")
+    else:
+        policy_path = files / "runtime-policy.json"
+        policy = json.loads(policy_path.read_bytes())
+        if change == "extra-read":
+            policy["permissions"].append({**policy["permissions"][-1], "operation": "runtime.handoff.inspect.v1"})
+        if change == "scope-prefix":
+            policy["permissions"][-1]["resource_match"] = "prefix"
+        if change == "different-version-resource":
+            policy["permissions"][-2]["resource"] = "versions/different/graph"
+        if change == "different-handler":
+            policy["descriptors"][-1]["handler_id"] = "process-runtime.v1:run.get"
+        if change == "different-descriptor-pin":
+            policy["descriptors"][-1]["fingerprint"] = "0" * 64
+        if change == "legacy-provider-run":
+            next(rule for rule in policy["permissions"] if rule["operation"] == "runtime.run.get.v1")["resource"] = "runs/different"
+        if change == "legacy-order":
+            policy["permissions"][0], policy["permissions"][1] = policy["permissions"][1], policy["permissions"][0]
+        write(policy_path, policy)
+        update_receipt(descriptor, lambda receipt: receipt["configuration_hashes"].update(
+            {"runtime-policy.json": sha(policy_path.read_bytes())}))
+    with pytest.raises(Rejected):
+        invoke(profile, descriptor)
+    with journal.connection() as db:
+        assert db.execute("SELECT configuration_sha256 FROM workspace_binding").fetchone()[0] == descriptor["previous_configuration"]["sha256"]
+
+
+def test_observation_refresh_and_inverse_require_the_exact_reviewed_predecessor_scope(tmp_path):
+    refresher, refresh, journal = fixtures(tmp_path / "refresh", observation_transition="refresh")
+    update_receipt(refresh, lambda receipt: receipt["runtime_observation"].update(run_id="different-run"))
+    with pytest.raises(Rejected, match="remove or change"):
+        invoke(refresher, refresh)
+    with journal.connection() as db:
+        assert db.execute("SELECT configuration_sha256 FROM workspace_binding").fetchone()[0] == refresh["previous_configuration"]["sha256"]
+
+    rollback, inverse, journal = fixtures(tmp_path / "rollback", observation_transition="rollback")
+    wrong = copy.deepcopy(inverse)
+    wrong["runtime_observation"]["run_id"] = "different-run"
+    with pytest.raises(Rejected, match="exact predecessor observation target"):
+        invoke(rollback, wrong)
+    ordinary = {key: item for key, item in inverse.items() if key != "runtime_observation"}
+    ordinary["schema"] = "frank.workspace-migration.v1"
+    with pytest.raises(Rejected, match="remove or change"):
+        invoke(rollback, ordinary)
+    with journal.connection() as db:
+        assert db.execute("SELECT configuration_sha256 FROM workspace_binding").fetchone()[0] == inverse["previous_configuration"]["sha256"]
+    assert invoke(rollback, inverse)["commands_preserved"]
+
+
+def test_provider_observation_handoff_requires_pending_legacy_command_to_stay_with_its_original_binding(tmp_path):
+    profile, descriptor, journal = fixtures(tmp_path, observation_transition="enable", provider=True)
+    journal.command({"request_id": "pending-provider-command", "operation": "actor.register"})
+    retained = journal.saved_command("pending-provider-command")
+    with pytest.raises(Rejected, match="unresolved intents"):
+        invoke(profile, descriptor)
+    assert journal.saved_command("pending-provider-command") == retained
+    with journal.connection() as db:
+        assert db.execute("SELECT configuration_sha256 FROM workspace_binding").fetchone()[0] == descriptor["previous_configuration"]["sha256"]
 
 
 @pytest.mark.parametrize("change",["holder-key","holder-store","holder-lineage","issuer","generation","predecessor","window","scope","activation"])

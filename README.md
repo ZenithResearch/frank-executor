@@ -25,14 +25,25 @@ PNG/JPEG reference to the same model turn. Missing input bytes never degrade to 
 filename, browser URL, shared workspace or model guess; see the
 [live-provider pilot](docs/hermes-live-provider-pilot.md).
 
+The optional `frank_executor.case_matrix_dispatch` API sends a retained Case
+release node through an explicitly reviewed Matrix route. It binds the recipient
+Entity, current owner activation, account and device, and preserves the original
+transaction for unknown outcomes. Its Matrix acknowledgement records delivery.
+The candidate adapter covers plaintext rooms. Encrypted rooms require a
+qualified crypto adapter.
+
 ## Install and verify
 
-Use Python3.12 and the matching public `process-runtime==0.1.0` distribution, which
-includes `process_runtime_client`. For reviewed sibling source checkouts:
+Use Python 3.12 and the matching public `process-runtime==0.1.0` distribution, which
+includes `process_runtime_client`. The optional Case proposal, Matrix and Anima
+modules also use the real `service-management` package. Install the exact reviewed
+Service build separately when using those modules or running the full source suite.
+The [public source workflow](.github/workflows/public-source.yml) pins the
+matching Runtime and Service source revisions. For those reviewed sibling checkouts:
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ../process-runtime -e '.[test]'
+.venv/bin/python -m pip install -e ../process-runtime -e ../service-management -e '.[test]'
 .venv/bin/python -m pytest -q --basetemp="${TMPDIR:-/tmp}/frank-owned-tests"
 ```
 
@@ -41,6 +52,17 @@ Native helper with a recorded source/artifact digest. See
 [verification](docs/verification.md). Tests use disposable stores, loopback Runtime
 and fake providers. Synthetic process output is not Native signature evidence.
 Private qualification logs are not part of this public repository.
+
+The optional `frank_executor.case_proposal` API requires the reviewed Runtime
+build that exposes the Procedure client and the matching `service-management`
+build. `assemble_case_proposal(..., generated=True)` prepares a proposal from
+exact owner reads. Keep its original command and digest for submission and
+read-only result recovery. Service verifies the Procedure publication before
+retaining the proposal. Plan release is a separate reviewed command.
+
+Run `tests/test_procedure_manifest.py` and `tests/test_case_proposal.py` against
+both reviewed builds to qualify this composition. The generated path requires
+`case.plan.generated-proposal.publish` and a configured Service Procedure reader.
 
 ## Execution and recovery
 

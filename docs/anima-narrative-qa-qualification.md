@@ -1,0 +1,29 @@
+# Anima Narrative and QA qualification
+
+The two seats use the retained `claude-hub` source at `f40d641ccecdce2fb23ea9d68556f21feb284b9a`. Frank verifies the selected SOP, role definitions, and exact skill file digests. Narrative and QA have independent input and response requirements and each uses the existing Case Matrix route for the selected Entity.
+
+| Seat | Required retained inputs | Response artifacts |
+| --- | --- | --- |
+| Narrative Development | Seat 3 brand-strategy handoff with sensory map, somatic markers, rituals and SMASH elements | Seat 4 narrative and platform writing guide JSON, plus a 500–1000 word summary |
+| QA | Seat 7 gap report and `seat_8_brief`, the exact package revision selected with that report, and authorized vault search observations for this client | Updated Markdown at the same logical package path, plus a Seat 8 report with a change log, package status and the three skill reports |
+
+The historical handoff exemplars inform the structured field checks. Their client data is outside the Anima input selection. The historical Runtime `brand_strategy`, `roundtable_record`, `human-approval` and `quality_report` outputs remain distinct from these role work products. QA’s three status values come from its seat definition. A valid status and artifact shape provide review evidence for the owner to assess.
+
+## Review and configure the exact selection
+
+1. Select the original Anima Procedure revision and its role files using the existing reviewed owner source process. Use `seat_source_binding()` to inspect the per-seat file pins, and supply `AnimaSeatSources` with a file reader scoped to those retained bytes.
+2. Select the exact original intake and separately verify brief readiness and pre-build approval for that intake and brief digest. Verify the client’s explicit no-reference disposition if the manifest is empty, or verify the retained original references. Both decisions need scoped immutable evidence. The actual retained qualification request, `anima-brand-request-01`, cannot establish these decisions from its empty `references` transport field.
+3. In the reviewed Case handling plan, create distinct nodes for `narrative-development` and `qa`. Select the role and its exact directory revision. Resolve either a Person or an Agent through the same owner-approved route and sender binding. Select the required role input artifacts on the node. The QA knowledge artifact carries the client, exact `snapshot_id`, recorded nonempty `queries`, and `findings` from an authorized read. Select the exact reviewed message for each delivery.
+4. Qualify the Service owner’s additive Matrix response registry with the two exact packaged schema files. Select the respective pin on the guarded recipient directory’s Matrix route, then issue the corresponding current sender binding. Each reply references two already-retained, Case-scoped source artifacts.
+5. Supply `read_admission(role, selector)` from the authenticated owner composition. The selector identifies the full Store and activation, Case reference, release ID, handling node ID and dispatch admission ID. The verified observation must supply the matching current dispatch scope, exact node, source binding, selected intake bytes, either confirmed references or a client-approved empty disposition, per-role input references and reviewed message. The readiness observation includes the exact brief review and reference-disposition refs. Connect `read_case_object(case_ref, reference)` to the authenticated scoped `case.object.read` result data. The retained Anima lane still requires an owner-selected readiness source and both real seat assignments.
+6. Use `anima_case_matrix.review_intent` with the selected role, Matrix account and Case selector to produce the exact intent for the separate owner dispatch review. After that owner review, use `anima_case_matrix.prepare_reviewed` with the exact pinned private Frank selection. It recomputes the role-qualified intent, checks the approval hash and invokes the same offline preparation as `python -m frank_executor.case_matrix_cli prepare`. The generic entrypoint also requires a current Service admission through its selected private socket. An explicitly approved send or recovery uses the corresponding `case_matrix_cli dispatch` or `recover` action with that original selection.
+7. After separate Service reply evidence admission, use `verify_response` on the retained evidence reference and the prepared role selection. It reads the matching original delivery and the two scoped artifact revisions. Completion, release, closure and requester reply use their respective owner decisions.
+
+The byte-exact schema sources are `contracts/anima-narrative-response.v1.schema.json` and `contracts/anima-qa-response.v1.schema.json`. The Service owner packages the same UTF-8 bytes and pins their SHA-256 independently of the existing base semantic profile. The seat source reference fixture is `contracts/fixtures/anima-seat-source-pins.v1.json`.
+
+| Role | Route response schema ID | SHA-256 |
+| --- | --- | --- |
+| Narrative | `urn:zenith:frank:anima:narrative-development:response:v1` | `be0cb49361aca4e17d5af687a993ceb606a5b13ac1a436bfcf21610a3fbdc751` |
+| QA | `urn:zenith:frank:anima:qa:response:v1` | `c759fd1e5114c11b73cd737c056e40878bc08bb81b86662dee5d5c58ebb0697b` |
+
+For role source tests, set `FRANK_Q1_ROLE_FIXTURE` to the root of the byte-exact source extraction, with the original intake fixture beside that root as `intake-request.fixture.json`. The positive protocol fixtures use a separate fixture organization and disposable owner readbacks. The retained Anima intake exercises denial when readiness evidence is missing. The tests verify private-socket journal preparation and retained response evidence without sending Matrix events or creating a review decision.

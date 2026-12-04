@@ -27,12 +27,37 @@ from process_runtime_client.client import validate_wire
 from .journal import APP_ID, Journal
 from .model import Rejected, UnknownOutcome, canonical, decode_json, digest, identity
 from .runtime import ContractValidator, GeneratedClientAdapter, RuntimeGateway
-from .wallet_authority import WalletCallAuthority, _pinned_file
+from .wallet_authority import (
+    MAX_EXECUTABLE_BYTES, WALLET_COMMAND_PROFILE, WALLET_OBSERVATION_PROFILE, WalletCallAuthority,
+    _pinned_file, _runtime_observation_scope,
+)
 
 MAX_INPUT_BYTES = 65_536
 MARKER = "frank-workspace-cleanup.json"
 COMMANDS = {"draft-put":"process.draft.put", "publish":"process.publish"}
 ACTIONS = ("check-config", "catalog", "get", "validate", "draft-put", "publish", "resume-command", "check-renewal", "migrate-binding")
+AUTHORING_SCOPE = "five authoring/catalog operations in one isolated Runtime store; events are store scoped"
+PROVIDER_SCOPE = "finite Frank Hermes pilot for one exact handoff, derived Run and Actor; authoring/catalog retained"
+MIGRATION_SCHEMA = "frank.workspace-migration.v1"
+OBSERVATION_ROLLBACK_SCHEMA = "frank.workspace-observation-rollback.v1"
+_OBSERVATION_AUDIENCE = "runtime://receiver-local"
+_AUTHORING_RULES = (
+    ("process.draft.put", "processes/", "prefix"), ("process.publish", "processes/", "prefix"),
+    ("process.get", "processes/", "prefix"), ("version.get", "versions/", "prefix"),
+    ("events.list", "events", "exact"),
+)
+_PROVIDER_STEP_OPERATIONS = (
+    "executor.claim", "executor.heartbeat", "executor.complete", "executor.fail", "executor.release",
+    "executor.effect.intent", "executor.effect.dispatch", "executor.effect.observe", "output.get", "attempt.get",
+)
+# Exact Runtime Workspace descriptors emitted by the Wallet f9e5a647 producer.
+# The descriptor digests cover opcode, handler and policy, independently of the
+# selected resource. A new descriptor protocol requires its own reviewed change.
+_OBSERVATION_DESCRIPTOR_PINS = {
+    "store.describe": "c9d58184aeb39d8e4114961b56e8d7022560add463a4ce332be56f312ba64559",
+    "version.graph": "adb729fdd5dec49394cba9d7b5c4039e6448fe632f6a746411b72d45f1188604",
+    "run.observation": "a6cd76972a80cf45522e83e1db077d70b7cae386f2f127dc78f43030d866b70b",
+}
 
 
 class CleanupUnresolved(Rejected):
@@ -170,7 +195,13 @@ def _renewal_complete(selection):
         "journal_capacity", "scope", "activation", "service_started", "runtime_store_initialized",
         "process_created", "run_created"}
     renewal = receipt.get("schema") == "castalia.wallet-workspace-renewal-complete.v1" if type(receipt) is dict else False
-    closed(receipt, required | ({"previous_complete"} if renewal else set()))
+    fields = required | ({"previous_complete"} if renewal else set())
+    if type(receipt) is dict and receipt.get("scope") == PROVIDER_SCOPE and renewal:
+        fields |= {"actor_id", "run_id", "handoff_id"}
+    if type(receipt) is dict and "runtime_observation" in receipt and renewal:
+        _runtime_observation_scope(receipt["runtime_observation"])
+        fields.add("runtime_observation")
+    closed(receipt, fields)
     if (receipt["schema"] not in {"castalia.wallet-workspace-setup-complete.v1", "castalia.wallet-workspace-renewal-complete.v1"}
             or any(receipt[n] is not False for n in ("activation", "service_started", "runtime_store_initialized", "process_created", "run_created"))
             or type(receipt["native_generation"]) is not int or not 1 <= receipt["native_generation"] <= 9_007_199_254_740_991
@@ -192,14 +223,102 @@ def _renewal_complete(selection):
     return receipt, configs
 
 
+def _runtime_operation(name):
+    return f"runtime.{name}.v1"
+
+
+def _legacy_rules(receipt):
+    scope = receipt["scope"]
+    if scope == AUTHORING_SCOPE:
+        return _AUTHORING_RULES
+    if scope != PROVIDER_SCOPE:
+        raise Rejected("Unsupported Workspace predecessor permission scope")
+    actor = identity(receipt["actor_id"])
+    handoff = pin(receipt["handoff_id"])
+    if receipt["run_id"] != f"handoff-{handoff[:48]}":
+        raise Rejected("Workspace provider Run differs from its exact handoff")
+    run_resource, actor_resource = f"runs/{receipt['run_id']}", f"actors/{actor}"
+    return (*_AUTHORING_RULES,
+            ("handoff.consume", f"handoffs/{handoff}", "exact"),
+            ("run.create", run_resource, "exact"), ("run.get", run_resource, "exact"),
+            ("actor.register", actor_resource, "exact"), ("work.list", f"{actor_resource}/work", "exact"),
+            ("artifact.put", "artifacts/", "prefix"), ("artifact.get", "artifacts/", "prefix"),
+            ("receipt.get", "receipts/", "prefix"),
+            *((name, f"{run_resource}/steps/", "prefix") for name in _PROVIDER_STEP_OPERATIONS))
+
+
+def _observation_rules(scope):
+    if scope is None:
+        return ()
+    return (("store.describe", "store", "exact"),
+            ("version.graph", f"versions/{scope['pin']['process_version']}/graph", "exact"),
+            ("run.observation", f"runs/{scope['run_id']}/observation", "exact"))
+
+
+def _renewal_policy(policy, receiver, receipt, config_root, holder, issuer):
+    closed(policy, ("schema", "audience", "keys", "descriptors", "permissions", "revoked_subject_keys"))
+    closed(receiver, ("schema", "audience", "native_verifier", "policy_file"))
+    closed(receiver["native_verifier"], ("executable", "sha256"))
+    pin(receiver["native_verifier"]["sha256"])
+    if (policy["schema"] != "runtime.receiver-policy.v1" or receiver["schema"] != "runtime.receiver-configuration.v1"
+            or receiver["audience"] != policy["audience"] or receiver["policy_file"] != str(config_root / "runtime-policy.json")
+            or type(policy["keys"]) is not list or len(policy["keys"]) != 1
+            or type(policy["permissions"]) is not list or type(policy["descriptors"]) is not list
+            or type(policy["revoked_subject_keys"]) is not list):
+        raise Rejected("Workspace receiver config differs from the finite renewal")
+    key = closed(policy["keys"][0], ("key_id", "public_key_hex", "status", "production_authority", "not_before", "not_after", "revoked_at"))
+    pin(issuer["public_key_hex"])
+    if (key["key_id"] != issuer["key_id"] or key["public_key_hex"] != issuer["public_key_hex"]
+            or key["status"] != "active" or key["production_authority"] is not True or key["revoked_at"] is not None
+            or type(key["not_before"]) is not int or type(key["not_after"]) is not int
+            or key["not_before"] != receipt["not_before"] or key["not_after"] != receipt["not_after"]):
+        raise Rejected("Workspace receiver issuer differs from the retained key")
+
+    legacy = _legacy_rules(receipt)
+    observation = _observation_rules(receipt.get("runtime_observation"))
+    expected = {(_runtime_operation(name), resource, match) for name, resource, match in (*legacy, *observation)}
+    actual = set()
+    for rule in policy["permissions"]:
+        closed(rule, ("subject_id", "key_id", "operation", "resource", "resource_match", "effect", "active", "not_before_ms", "not_after_ms"))
+        if (rule["subject_id"] != holder["subject_id"] or rule["key_id"] != holder["key_id"]
+                or rule["effect"] != "allow" or rule["active"] is not True
+                or rule["not_before_ms"] != receipt["not_before"] * 1000 or rule["not_after_ms"] != receipt["not_after"] * 1000
+                or any(type(rule[name]) is not str for name in ("operation", "resource", "resource_match"))):
+            raise Rejected("Workspace permission differs from its finite reviewed scope")
+        actual.add((rule["operation"], rule["resource"], rule["resource_match"]))
+    if actual != expected or len(actual) != len(policy["permissions"]):
+        raise Rejected("Workspace renewal changes its exact operation/resource permissions")
+
+    descriptors = set()
+    for descriptor in policy["descriptors"]:
+        closed(descriptor, ("operation", "fingerprint", "handler_id"))
+        if type(descriptor["operation"]) is not str or type(descriptor["handler_id"]) is not str:
+            raise Rejected("Workspace receiver descriptor is malformed")
+        pin(descriptor["fingerprint"])
+        descriptors.add(descriptor["operation"])
+    if descriptors != {operation for operation, _, _ in expected} or len(descriptors) != len(policy["descriptors"]):
+        raise Rejected("Workspace receiver descriptors differ from the reviewed operation set")
+    if observation:
+        added_descriptors = [{"operation": _runtime_operation(name), "fingerprint": _OBSERVATION_DESCRIPTOR_PINS[name],
+                              "handler_id": f"process-runtime.v1:{name}"} for name, _, _ in observation]
+        if (policy["audience"] != _OBSERVATION_AUDIENCE
+                or policy["descriptors"][-len(observation):] != added_descriptors
+                or [rule["operation"] for rule in policy["permissions"][-len(observation):]]
+                != [descriptor["operation"] for descriptor in added_descriptors]):
+            raise Rejected("Workspace observation permissions must append only the exact pinned receiver descriptors")
+
+
 def _migration_evidence(profile, value):
     """Compare pinned public producer receipts, never custody or authority output.
 
     These owner-selected metadata facts cannot grant a permission or refresh a
     pending challenge. Native and Runtime still validate every actual request.
     """
-    closed(value, ("schema", "previous_configuration", "previous_complete", "renewed_complete"))
-    if value["schema"] != "frank.workspace-migration.v1":
+    schema = value.get("schema") if type(value) is dict else None
+    rollback = schema == OBSERVATION_ROLLBACK_SCHEMA
+    fields = {"schema", "previous_configuration", "previous_complete", "renewed_complete"}
+    closed(value, fields | ({"runtime_observation"} if rollback else set()))
+    if schema not in (MIGRATION_SCHEMA, OBSERVATION_ROLLBACK_SCHEMA):
         raise Rejected("Explicit workspace owner migration required")
     closed(value["previous_configuration"], ("path", "sha256"))
     previous = load_profile(value["previous_configuration"]["path"], value["previous_configuration"]["sha256"])
@@ -215,11 +334,28 @@ def _migration_evidence(profile, value):
             or new["native_generation"] != old["native_generation"] + 1
             or new["not_before"] < old["not_before"] or new["not_after"] <= old["not_after"]):
         raise Rejected("Workspace renewal does not extend its exact predecessor")
+    previous_observation = old.get("runtime_observation")
+    observation = new.get("runtime_observation")
+    if rollback:
+        if (previous_observation is None or observation is not None
+                or _runtime_observation_scope(value["runtime_observation"]) != previous_observation):
+            raise Rejected("Reviewed rollback must withdraw its exact predecessor observation target")
+    elif previous_observation is not None and previous_observation != observation:
+        raise Rejected("Workspace successor may not remove or change the reviewed observation target")
+    if old["scope"] == PROVIDER_SCOPE and observation is None and not rollback:
+        raise Rejected("Provider journal migration requires the reviewed observation successor")
     _same_except(old, new, ("schema", "plan_sha256", "holder", "native_generation", "native_sha256",
-                           "configuration_hashes", "not_before", "not_after", "previous_complete"))
+                           "configuration_hashes", "not_before", "not_after", "previous_complete", "runtime_observation"))
     root = path(old["root"])
     if path(after["journal"]) != root / "data/frank-workspace.db":
         raise Rejected("Workspace journal differs from retained setup root")
+    if observation is not None or rollback:
+        if path(after["wallet"]["executable"]) != root / "native/castalia-wallet-service":
+            raise Rejected("Observation handoff requires the exact selected Workspace Wallet executable")
+        verifier = closed(nc["runtime-receiver.json"].get("native_verifier"), ("executable", "sha256"))
+        if path(verifier["executable"]) != root / "native/process-runtime-secs-check":
+            raise Rejected("Observation handoff requires the exact selected Workspace receiver executable")
+        _pinned_file(path(verifier["executable"]), pin(verifier["sha256"]), MAX_EXECUTABLE_BYTES, executable=True)
     oh, nh = old["holder"], new["holder"]
     holder_fields = ("schema", "store_id", "subject_id", "purpose", "application", "state_revision",
         "key_generation", "key_id", "public_key_hex", "public_key_sha256", "state", "created_at", "key_created_at",
@@ -252,14 +388,18 @@ def _migration_evidence(profile, value):
                 or master["wallet"]["configuration_sha256"] != receipt["configuration_hashes"]["wallet-command.json"]):
             raise Rejected("Workspace master differs from its pinned public receipt")
         w, n, p, r = (configs[k] for k in ("wallet-command.json", "command-authority.json", "runtime-policy.json", "runtime-receiver.json"))
-        closed(w, ("schema", "application", "native_configuration", "native_configuration_sha256", "wallet_root", "store_binding", "expected_state"))
+        scope = receipt.get("runtime_observation")
+        wallet_fields = {"schema", "application", "native_configuration", "native_configuration_sha256",
+                         "wallet_root", "store_binding", "expected_state"}
+        closed(w, wallet_fields | ({"runtime_observation"} if scope is not None else set()))
         closed(n, native_fields)
         closed(w["store_binding"], ("store_id", "subject_id", "application", "purpose", "minimum_revision"))
         closed(w["expected_state"], ("state_revision", "state_sha256"))
         closed(n["wallet_observation_pin"], ("schema", "store_id", "minimum_state_revision", "minimum_key_generation", "expected_wallet_reference_sha256"))
         wp = n["wallet_observation_pin"]
         issuer = closed(receipt["command_issuer"], ("node_id", "key_id", "public_key_hex"))
-        if (w["schema"] != "castalia.wallet-service-command.v1" or w["application"] != "runtime"
+        wallet_schema = WALLET_OBSERVATION_PROFILE if scope is not None else WALLET_COMMAND_PROFILE
+        if (w["schema"] != wallet_schema or w.get("runtime_observation") != scope or w["application"] != "runtime"
                 or w["wallet_root"] != str(root / "authority/wallet") or n["wallet_root"] != w["wallet_root"]
                 or w["native_configuration"] != str(config_root / "command-authority.json")
                 or w["native_configuration_sha256"] != receipt["configuration_hashes"]["command-authority.json"]
@@ -274,38 +414,24 @@ def _migration_evidence(profile, value):
                 or wp["minimum_state_revision"] != holder["state_revision"] or wp["minimum_key_generation"] != holder["key_generation"]):
             raise Rejected("Workspace configs do not bind the retained holder and Native owner")
         pin(wp["expected_wallet_reference_sha256"])
-        closed(p, ("schema", "audience", "keys", "descriptors", "permissions", "revoked_subject_keys"))
-        closed(r, ("schema", "audience", "native_verifier", "policy_file"))
-        if (p["schema"] != "runtime.receiver-policy.v1" or r["schema"] != "runtime.receiver-configuration.v1"
-                or r["audience"] != p["audience"] or r["policy_file"] != str(config_root / "runtime-policy.json")
-                or type(p["keys"]) is not list or len(p["keys"]) != 1
-                or type(p["permissions"]) is not list or len(p["permissions"]) != 5):
-            raise Rejected("Workspace receiver config differs from the finite renewal")
-        key = p["keys"][0]
-        if (type(key) is not dict or key.get("key_id") != issuer["key_id"] or key.get("public_key_hex") != issuer["public_key_hex"]
-                or key.get("not_before") != receipt["not_before"] or key.get("not_after") != receipt["not_after"]):
-            raise Rejected("Workspace receiver issuer differs from the retained key")
-        expected = {("runtime."+name+".v1", resource, match) for name, resource, match in (
-            ("process.draft.put", "processes/", "prefix"), ("process.publish", "processes/", "prefix"),
-            ("process.get", "processes/", "prefix"), ("version.get", "versions/", "prefix"), ("events.list", "events", "exact"))}
-        actual = set()
-        for rule in p["permissions"]:
-            closed(rule, ("subject_id", "key_id", "operation", "resource", "resource_match", "effect", "active", "not_before_ms", "not_after_ms"))
-            if (rule["subject_id"] != holder["subject_id"] or rule["key_id"] != holder["key_id"]
-                    or rule["effect"] != "allow" or rule["active"] is not True
-                    or rule["not_before_ms"] != receipt["not_before"] * 1000 or rule["not_after_ms"] != receipt["not_after"] * 1000):
-                raise Rejected("Workspace permission differs from its original finite scope")
-            actual.add((rule["operation"], rule["resource"], rule["resource_match"]))
-        if actual != expected:
-            raise Rejected("Workspace renewal changes its five operation/resource permissions")
-    _same_except(oc["wallet-command.json"], nc["wallet-command.json"], ("native_configuration", "native_configuration_sha256", "store_binding", "expected_state"))
+        _renewal_policy(p, r, receipt, config_root, holder, issuer)
+    _same_except(oc["wallet-command.json"], nc["wallet-command.json"],
+                 ("schema", "runtime_observation", "native_configuration", "native_configuration_sha256", "store_binding", "expected_state"))
     _same_except(oc["command-authority.json"], nc["command-authority.json"], ("wallet_observation_pin", "native_generation", "native_sha256"))
     _same_except(oc["command-authority.json"]["wallet_observation_pin"], nc["command-authority.json"]["wallet_observation_pin"], ("minimum_state_revision", "expected_wallet_reference_sha256"))
     _same_except(oc["runtime-receiver.json"], nc["runtime-receiver.json"], ("policy_file",))
-    _same_except(oc["runtime-policy.json"], nc["runtime-policy.json"], ("keys", "permissions"))
-    _same_except(oc["runtime-policy.json"]["keys"][0], nc["runtime-policy.json"]["keys"][0], ("not_before", "not_after"))
-    # Ordering is retained too; a reordered grant list is not a window-only change.
-    for old_rule, new_rule in zip(oc["runtime-policy.json"]["permissions"], nc["runtime-policy.json"]["permissions"]):
+    old_policy, new_policy = oc["runtime-policy.json"], nc["runtime-policy.json"]
+    _same_except(old_policy, new_policy, ("keys", "permissions", "descriptors"))
+    _same_except(old_policy["keys"][0], new_policy["keys"][0], ("not_before", "not_after"))
+    observation_names = {_runtime_operation(name) for name in _OBSERVATION_DESCRIPTOR_PINS}
+    legacy_descriptors = [[row for row in policy["descriptors"] if row["operation"] not in observation_names]
+                          for policy in (old_policy, new_policy)]
+    if legacy_descriptors[0] != legacy_descriptors[1]:
+        raise Rejected("Workspace migration changes retained legacy receiver descriptors")
+    legacy_permissions = [[row for row in policy["permissions"] if row["operation"] not in observation_names]
+                          for policy in (old_policy, new_policy)]
+    # Ordering is retained too; a reordered legacy grant list changes the predecessor policy.
+    for old_rule, new_rule in zip(*legacy_permissions, strict=True):
         _same_except(old_rule, new_rule, ("not_before_ms", "not_after_ms"))
     previous.current(); profile.current()
     return previous
