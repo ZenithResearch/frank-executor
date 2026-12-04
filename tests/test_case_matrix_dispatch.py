@@ -172,6 +172,48 @@ def test_lost_reply_requires_explicit_byte_identical_recovery_after_restart(fixt
     assert mock.puts[0] == mock.puts[1] and len(mock.effects) == 1
 
 
+@pytest.mark.parametrize("change", ["room-mode", "account-device", "owner-scope"])
+def test_encrypted_dispatch_rechecks_matrix_and_owner_after_crypto(fixture,change):
+    mock, dispatcher, current, _, path = fixture
+    mock.encrypted = True
+    matrix = dispatcher()._matrix
+    matrix.encrypted_case_rooms = frozenset({ROOM})
+
+    class ChangesWhileEncrypting:
+        async def encrypt(self, selection):
+            if change == "room-mode":
+                mock.encrypted = False
+            elif change == "account-device":
+                mock.device_id = "MOVED"
+            else:
+                current[0] = None
+            return {"account":selection["account"],"room_id":ROOM,"transaction_id":selection["transaction_id"],
+                    "intent_sha256":selection["intent_sha256"],"ciphertext":{"algorithm":"m.megolm.v1.aes-sha2",
+                    "device_id":ACCOUNT["device_id"],"ciphertext":"fixture","sender_key":"fixture","session_id":"fixture"}}
+
+    app = dispatcher(case_encryption=ChangesWhileEncrypting())
+    ref = app.prepare(current[0],MESSAGE)
+    with pytest.raises(Rejected):
+        arun(app.dispatch(ref))
+    assert not mock.puts
+    assert Journal(path).case_matrix_delivery(ref.delivery_id,ref.intent_sha256)["state"] == "intent"
+
+
+def test_a_changed_exact_review_requires_a_new_admission_identity(fixture):
+    mock, dispatcher, current, _, path = fixture
+    app = dispatcher()
+    original = app.prepare(current[0],MESSAGE)
+    changed = MESSAGE + " Additional reviewed text."
+    current[0]["message_sha256"] = sha256(changed.encode()).hexdigest()
+    with pytest.raises(Rejected,match="identity reused"):
+        app.prepare(current[0],changed)
+    current[0]["admission_id"] = "fresh-review"
+    fresh = app.prepare(current[0],changed)
+    assert fresh.delivery_id != original.delivery_id
+    assert Journal(path).case_matrix_delivery(original.delivery_id,original.intent_sha256)["state"] == "superseded"
+    assert not mock.puts
+
+
 def test_encrypted_dispatch_retains_ciphertext_before_send_and_keeps_it_on_restart(fixture):
     mock, dispatcher, current, _, path = fixture
     mock.encrypted=True

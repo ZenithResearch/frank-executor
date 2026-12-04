@@ -4,6 +4,10 @@
 
 ### Added
 
+- Run a privately reviewed Case Matrix transaction through Frank — recheck
+  current Service admission and the live Matrix device and room before sending
+  exact retained bytes or resolving an uncertain original.
+
 - Keep the reviewed Matrix transport mode and exact outbound Case ciphertext
   in the Frank journal before sending. Recovery keeps the same room, device,
   correlation and encrypted transaction bytes.

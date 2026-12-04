@@ -122,6 +122,30 @@ class CaseMatrixIntent:
     correlation_id: str
 
 
+def build_case_matrix_intent(owner_scope, account, message):
+    """Produce immutable review bytes before touching the journal or Matrix."""
+    scope, account = _scope(owner_scope), _account(account)
+    _require(type(message) is str and 0 < len(message) <= 32_768 and "\0" not in message,
+             "Matrix requires bounded reviewed content")
+    try:
+        message_bytes = message.encode("utf-8")
+    except UnicodeError:
+        raise Rejected("Reviewed Matrix content is not valid UTF-8") from None
+    _require(sha256(message_bytes).hexdigest() == scope["message_sha256"], "Matrix message differs from reviewed content")
+    logical_store = {key: scope["service_store"][key] for key in ("store_id", "dataset_epoch")}
+    slot = digest({"service_store": logical_store, "case_id": scope["case_ref"]["canonical_id"],
+                   "release_id": scope["release_id"], "node_id": scope["node_id"]})
+    delivery = "case-delivery-" + digest({"slot": slot, "admission_id": scope["admission_id"]})
+    correlation = "case-response-" + digest(delivery)
+    content = {"msgtype": CASE_DISPATCH_MSGTYPE, "body": message, CASE_DISPATCH_MSGTYPE: {
+        "delivery_id": delivery, "correlation_id": correlation, "case_id": scope["case_ref"]["canonical_id"],
+        "release_id": scope["release_id"], "plan_sha256": scope["plan_ref"]["sha256"], "node_id": scope["node_id"],
+        "route_id": scope["route"]["route_id"], "response_schema": scope["route"]["response_schema"],
+    }}
+    return {"schema": "frank.case-matrix-intent.v1", "delivery_id": delivery, "correlation_id": correlation,
+            "slot": slot, "owner_scope": scope, "account": account, "message_bytes": canonical(content).decode()}
+
+
 class CaseMatrixDispatcher:
     def __init__(self, journal, matrix, *, account, current_owner_scope, clock, case_encryption=None):
         _require(type(journal) is Journal and isinstance(matrix, MatrixAdapter) and callable(current_owner_scope)
@@ -145,31 +169,12 @@ class CaseMatrixDispatcher:
                  "The exact Matrix route is expired or belongs to a different homeserver")
 
     def prepare(self, owner_scope, message):
-        """Retain the exact reviewed bytes without network access."""
-        scope = _scope(owner_scope)
-        _require(type(message) is str and 0 < len(message) <= 32_768 and "\0" not in message,
-                 "Matrix requires bounded reviewed content")
-        try:
-            message_bytes = message.encode("utf-8")
-        except UnicodeError:
-            raise Rejected("Reviewed Matrix content is not valid UTF-8") from None
-        _require(sha256(message_bytes).hexdigest() == scope["message_sha256"], "Matrix message differs from reviewed content")
+        """Retain the exact current reviewed bytes before connecting to Matrix."""
+        intent = build_case_matrix_intent(owner_scope,self._account,message)
+        scope = intent["owner_scope"]
         self._validate_current(scope)
-        logical_store = {key: scope["service_store"][key] for key in ("store_id", "dataset_epoch")}
-        slot = digest({"service_store": logical_store, "case_id": scope["case_ref"]["canonical_id"],
-                       "release_id": scope["release_id"], "node_id": scope["node_id"]})
-        delivery = "case-delivery-" + digest({"slot": slot, "admission_id": scope["admission_id"]})
-        correlation = "case-response-" + digest(delivery)
-        content = {"msgtype": CASE_DISPATCH_MSGTYPE, "body": message, CASE_DISPATCH_MSGTYPE: {
-            "delivery_id": delivery, "correlation_id": correlation, "case_id": scope["case_ref"]["canonical_id"],
-            "release_id": scope["release_id"], "plan_sha256": scope["plan_ref"]["sha256"], "node_id": scope["node_id"],
-            "route_id": scope["route"]["route_id"], "response_schema": scope["route"]["response_schema"],
-        }}
-        intent = {"schema": "frank.case-matrix-intent.v1", "delivery_id": delivery, "correlation_id": correlation,
-                  "slot": slot, "owner_scope": scope, "account": self._account,
-                  "message_bytes": canonical(content).decode()}
         retained=self._journal.retain_case_matrix_intent(intent,transport=self._transport(scope["route"]))
-        return CaseMatrixIntent(delivery,retained,correlation)
+        return CaseMatrixIntent(intent["delivery_id"],retained,intent["correlation_id"])
 
     async def dispatch(self, reference):
         return await self._send(reference, recovery=False)
@@ -184,12 +189,13 @@ class CaseMatrixDispatcher:
         intent = saved["intent"]
         _require(intent["correlation_id"] == reference.correlation_id and intent["account"] == self._account,
                  "Case Matrix retry changed correlation or account binding")
+        scope, route = intent["owner_scope"], intent["owner_scope"]["route"]
         if saved["state"] == "acknowledged":
+            self._validate_current(scope)
             return saved["ack"]
         _require(saved["state"] != "superseded", "Case Matrix intent was superseded before dispatch")
         if saved["state"] != ("unknown" if recovery else "intent"):
             raise UnknownOutcome("Case Matrix delivery requires its original explicit recovery selector")
-        scope, route = intent["owner_scope"], intent["owner_scope"]["route"]
         self._validate_current(scope)
         sending = False
         mode,policy_sha256=self._transport(route)

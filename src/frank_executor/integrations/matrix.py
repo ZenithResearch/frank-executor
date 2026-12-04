@@ -144,8 +144,7 @@ class MatrixAdapter:
             raise Rejected("Case dispatch differs from the configured account or explicit Matrix route")
         return self.token
 
-    async def _send_case_message(self, account, route, *, transaction_id, content, before_send, seal_ciphertext=None):
-        """Bound Case transport using the explicitly selected room security profile."""
+    async def _case_preflight(self, account, route, *, encrypted):
         token = self._case_route(account, route)
         homeserver, room = account["homeserver"], route["room_id"]
         encoded_room = quote(room, safe="")
@@ -160,7 +159,7 @@ class MatrixAdapter:
         encryption = await self._call_pinned(homeserver, token, "GET",
             f"/rooms/{encoded_room}/state/m.room.encryption", missing_ok=True, case_state=True)
         event_type="m.room.message"
-        if seal_ciphertext is not None:
+        if encrypted:
             if (room not in self.encrypted_case_rooms or not isinstance(encryption,dict)
                     or encryption.get("algorithm")!="m.megolm.v1.aes-sha2"):
                 raise Rejected("The reviewed encrypted Case route requires its original Megolm room")
@@ -176,12 +175,19 @@ class MatrixAdapter:
             raise Rejected("Matrix account may not send the reviewed Case message")
         if self._case_route(account, route) != token:
             raise Rejected("Matrix credential changed during Case dispatch preflight")
+        return token, event_type
+
+    async def _send_case_message(self, account, route, *, transaction_id, content, before_send, seal_ciphertext=None):
+        """Bound Case transport using the explicitly selected room security profile."""
+        encrypted = seal_ciphertext is not None
+        token, event_type = await self._case_preflight(account, route, encrypted=encrypted)
         if seal_ciphertext is not None:
-            content=await seal_ciphertext()
-            if self._case_route(account, route)!=token:
-                raise Rejected("Matrix credential changed while encrypting the Case dispatch")
+            content = await seal_ciphertext()
+            if await self._case_preflight(account, route, encrypted=encrypted) != (token,event_type):
+                raise Rejected("Matrix account or room policy changed while preparing ciphertext")
         before_send()
-        data = await self._call_pinned(homeserver, token, "PUT",
+        encoded_room = quote(route["room_id"], safe="")
+        data = await self._call_pinned(account["homeserver"], token, "PUT",
             f"/rooms/{encoded_room}/send/{event_type}/{quote(transaction_id, safe='')}",
             content=content, content_type="application/json")
         reference = data.get("event_id") if isinstance(data, dict) else None
